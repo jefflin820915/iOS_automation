@@ -1,6 +1,7 @@
 """Page object for handling the Devices tab, tab navigation, and opening device pages in iGHP."""
 
 import contextlib
+import re
 import time
 from typing import Any, Iterator, List, Optional, Tuple
 from appium.webdriver.common.appiumby import AppiumBy
@@ -40,6 +41,7 @@ class GHPDevicePage(BasePage):
 
     TRANSIENT_NOT_LIVE_STATUS_KEYWORDS: Tuple[str, ...] = (
         "ready",
+        "unsupported",
         "initializing",
         "connecting",
         "updating",
@@ -405,8 +407,14 @@ class GHPDevicePage(BasePage):
             return "offline"
         return "online"
 
+    @staticmethod
+    def _is_tile_status_on(status: str) -> bool:
+        """Return True when tile status text indicates the camera is 'On'."""
+        tokens = re.findall(r"[a-z]+", (status or "").strip().lower())
+        return "on" in tokens
+
     def _is_tile_status_pending_ready(self, status: str) -> bool:
-        """Return True when tile status is a transient pre-live state such as 'Ready'."""
+        """Return True when tile status is a pre-live state such as 'Ready' or 'Unsupported'."""
         low = self._norm(status)
         if not low:
             return False
@@ -505,29 +513,33 @@ class GHPDevicePage(BasePage):
             max_scrolls: int = 8,
             ready_wait_timeout: float = 60.0,
             allow_app_restart: bool = True,
-            post_restart_wait_timeout: float = 15.0,
+            post_restart_wait_timeout: float = 4.0,
+            max_app_restarts: int = 5,
     ) -> Tuple[WebElement, str, str]:
-        """Wait & pull-to-refresh while a newly paired camera shows 'Ready' until it transitions to 'On'.
-
-        If the timeout expires while the status still indicates 'Ready' (or another transient
-        pre-live state), restart the iGHP app once and re-check the device status.
-        """
+        """Wait for a newly paired camera showing 'Ready'/'Unsupported' to become 'On', relaunching iGHP up to 5 times."""
         tile, title, status = initial_hit
         if not self._is_tile_status_pending_ready(status) or ready_wait_timeout <= 0:
             return tile, title, status
 
+        status_low = self._norm(status)
+        # 'Unsupported' rarely clears via pull-to-refresh alone, so do at most 1 quick refresh before relaunching.
+        initial_poll_timeout = (
+            min(ready_wait_timeout, 2.0)
+            if "unsupported" in status_low
+            else min(ready_wait_timeout, 15.0)
+        )
         self._logger.info(
             f"[Device Status] '{title}' currently shows '{status}'. "
-            f"Waiting for status -> 'On' before entering Camera Live View (up to {int(ready_wait_timeout)}s)..."
+            f"Waiting for status -> 'On' before entering Camera Live View (initial check {initial_poll_timeout:.1f}s)..."
         )
-        deadline = time.time() + ready_wait_timeout
+        deadline = time.time() + max(0.0, initial_poll_timeout)
         last_logged_status = status
         poll_count = 0
 
         while time.time() < deadline:
-            time.sleep(2.0)
+            time.sleep(min(2.0, max(0.05, deadline - time.time())))
             poll_count += 1
-            if poll_count % 3 == 0:
+            if "unsupported" in status_low or poll_count % 3 == 0:
                 self._pull_down_to_refresh_devices()
 
             fresh = self._find_visible_tile_for_name(title) or self._locate_device_tile_with_scroll(
@@ -539,16 +551,17 @@ class GHPDevicePage(BasePage):
             if status != last_logged_status:
                 self._logger.info(f"[Device Status] '{title}' status update: '{status}'")
                 last_logged_status = status
-            if not self._is_tile_status_pending_ready(status):
+            if self._is_tile_status_on(status) or not self._is_tile_status_pending_ready(status):
                 self._logger.info(
                     f"[Device Status] '{title}' transitioned to '{status}'. Entering Camera Live View..."
                 )
                 return tile, title, status
 
-        if allow_app_restart:
+        restarts_budget = max(1, int(max_app_restarts)) if allow_app_restart else 0
+        for restart_idx in range(1, restarts_budget + 1):
             self._logger.warning(
-                f"[Device Status] '{title}' is still '{status}' after {int(ready_wait_timeout)}s; "
-                "restarting iGHP app to re-check status..."
+                f"[Device Status] '{title}' is still '{status}'; "
+                f"relaunching iGHP app to re-check for 'On' (attempt {restart_idx}/{restarts_budget})..."
             )
             self._restart_ghp_for_device_refresh()
             restarted_hit = self._find_visible_tile_for_name(
@@ -561,30 +574,46 @@ class GHPDevicePage(BasePage):
                     title) or self._locate_device_tile_with_scroll(
                     target_name, max_scrolls=max_scrolls
                 )
-            if restarted_hit is not None:
-                tile, title, status = restarted_hit
+            if restarted_hit is None:
+                continue
+
+            tile, title, status = restarted_hit
+            self._logger.info(
+                f"[Device Status] After iGHP relaunch ({restart_idx}/{restarts_budget}), "
+                f"'{title}' status is '{status}'."
+            )
+            if self._is_tile_status_on(status) or not self._is_tile_status_pending_ready(status):
                 self._logger.info(
-                    f"[Device Status] After iGHP app restart, '{title}' status is '{status}'."
+                    f"[Device Status] '{title}' is '{status}' after relaunch {restart_idx}/{restarts_budget}. "
+                    "Entering Camera Live View..."
                 )
-                if not self._is_tile_status_pending_ready(status):
-                    self._logger.info(
-                        f"[Device Status] After app restart, '{title}' transitioned to '{status}'. "
-                        "Entering Camera Live View..."
+                return tile, title, status
+
+            effective_post_wait = (
+                min(post_restart_wait_timeout, 4.0) if ready_wait_timeout >= 2.0 else 0.0
+            )
+            if effective_post_wait > 0:
+                post_deadline = time.time() + effective_post_wait
+                while time.time() < post_deadline:
+                    time.sleep(min(2.0, max(0.05, post_deadline - time.time())))
+                    self._pull_down_to_refresh_devices()
+                    polled = self._find_visible_tile_for_name(
+                        title) or self._locate_device_tile_with_scroll(
+                        target_name, max_scrolls=max_scrolls
                     )
-                    return tile, title, status
-                effective_post_wait = min(post_restart_wait_timeout, max(0.0, ready_wait_timeout))
-                if effective_post_wait > 0:
-                    return self._wait_until_camera_tile_ready(
-                        target_name,
-                        restarted_hit,
-                        max_scrolls=max_scrolls,
-                        ready_wait_timeout=effective_post_wait,
-                        allow_app_restart=False,
-                        post_restart_wait_timeout=0.0,
-                    )
+                    if polled is None:
+                        continue
+                    tile, title, status = polled
+                    if self._is_tile_status_on(status) or not self._is_tile_status_pending_ready(
+                            status):
+                        self._logger.info(
+                            f"[Device Status] '{title}' transitioned to '{status}' after relaunch "
+                            f"{restart_idx}/{restarts_budget}. Entering Camera Live View..."
+                        )
+                        return tile, title, status
 
         self._logger.warning(
-            f"[Device Status] '{title}' is still '{status}' after waiting; "
+            f"[Device Status] '{title}' is still '{status}' after {restarts_budget} iGHP relaunch attempt(s); "
             "attempting entry anyway..."
         )
         return tile, title, status
