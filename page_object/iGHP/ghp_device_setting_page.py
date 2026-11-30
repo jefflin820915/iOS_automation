@@ -2,7 +2,7 @@
 
 import contextlib
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from appium.webdriver.common.appiumby import AppiumBy
 from appium.webdriver.webdriver import WebDriver
 from appium.webdriver.webelement import WebElement
@@ -178,6 +178,7 @@ class GHPDeviceSettingPage(BasePage):
         super().__init__(driver, timeout=timeout)
         self._logger = logging_utils.get_logger(__name__, "ghp_device_setting")
         self.device_tech_info: Dict[str, str] = {}
+        self._fast_probe_depth: int = 0
 
     @classmethod
     def _resolve_page(cls, ctx: Any) -> "GHPDeviceSettingPage":
@@ -196,18 +197,23 @@ class GHPDeviceSettingPage(BasePage):
 
     @contextlib.contextmanager
     def _fast_probe(self) -> Iterator[None]:
+        depth = getattr(self, "_fast_probe_depth", 0)
+        self._fast_probe_depth = depth + 1
         default_wait = getattr(constants, "DEFAULT_IMPLICIT_WAIT_SECONDS", 10.0)
-        try:
-            self.driver.implicitly_wait(0)
-        except Exception:
-            pass
+        if depth == 0:
+            try:
+                self.driver.implicitly_wait(0)
+            except Exception:
+                pass
         try:
             yield
         finally:
-            try:
-                self.driver.implicitly_wait(default_wait)
-            except Exception:
-                pass
+            self._fast_probe_depth = max(0, getattr(self, "_fast_probe_depth", 1) - 1)
+            if self._fast_probe_depth == 0:
+                try:
+                    self.driver.implicitly_wait(default_wait)
+                except Exception:
+                    pass
 
     def _read_text(self, elem: WebElement) -> str:
         for attr in ("value", "label", "name"):
@@ -237,7 +243,7 @@ class GHPDeviceSettingPage(BasePage):
             self,
             direction: str = "down",
             x_ratio: float = 0.5,
-            span: Tuple[float, float] = (0.74, 0.26),
+            span: Tuple[float, float] = (0.80, 0.22),
     ) -> None:
         w, h = self._get_window_dimensions()
         # Clamp x strictly inside [90, w-40] so drags never enter iOS's left-edge back-pop zone
@@ -260,9 +266,10 @@ class GHPDeviceSettingPage(BasePage):
                 pass
         time.sleep(0.6)
 
-    def _get_settings_scroll_signature(self) -> Tuple[Tuple[str, int], ...]:
+    def _get_settings_scroll_signature(self, skip_player_check: bool = False) -> Tuple[
+        Tuple[str, int], ...]:
         """Capture a lightweight signature of bottom-most visible Settings items to detect scroll movement."""
-        if self._is_on_camera_player_screen():
+        if not skip_player_check and self._is_on_camera_player_screen():
             return (("__PLAYER_SCREEN__", 0),)
         _win_w, win_h = self._get_window_dimensions()
         sig: List[Tuple[str, int]] = []
@@ -272,7 +279,7 @@ class GHPDeviceSettingPage(BasePage):
                     elems = self.driver.find_elements(AppiumBy.CLASS_NAME, cls_name)
                 except WebDriverException:
                     continue
-                for el in elems[-6:]:
+                for el in elems[-4:]:
                     try:
                         r = el.rect
                         if not isinstance(r, dict):
@@ -289,23 +296,24 @@ class GHPDeviceSettingPage(BasePage):
                         continue
                 if sig:
                     break
-        return tuple(sig[-6:])
+        return tuple(sig[-4:])
 
-    def _scroll_settings_down_checked(self) -> bool:
+    def _scroll_settings_down_checked(self, skip_prechecks: bool = False) -> bool:
         """Scroll Settings down via pure vertical touch drags (avoiding mobile:scroll responder dismissal)."""
-        if self._is_on_camera_player_screen():
-            return False
-        if self._find_settings_decommission_button() is not None:
-            return False
+        if not skip_prechecks:
+            if self._is_on_camera_player_screen():
+                return False
+            if self._find_settings_decommission_button() is not None:
+                return False
 
-        before_sig = self._get_settings_scroll_signature()
+        before_sig = self._get_settings_scroll_signature(skip_player_check=True)
         self._scroll_settings("down", x_ratio=0.5)
         if self._is_on_camera_player_screen():
             return False
         if self._find_settings_decommission_button() is not None:
             return True
 
-        after_sig = self._get_settings_scroll_signature()
+        after_sig = self._get_settings_scroll_signature(skip_player_check=True)
         if not before_sig or after_sig != before_sig:
             return True
 
@@ -316,7 +324,7 @@ class GHPDeviceSettingPage(BasePage):
             return False
         if self._find_settings_decommission_button() is not None:
             return True
-        return self._get_settings_scroll_signature() != before_sig
+        return self._get_settings_scroll_signature(skip_player_check=True) != before_sig
 
     @classmethod
     def _match_canonical_key(cls, raw_label: str) -> Optional[str]:
@@ -329,10 +337,12 @@ class GHPDeviceSettingPage(BasePage):
                     return canonical
         return None
 
-    def _collect_visible_kv_pairs(self, collected: Dict[str, str]) -> None:
-        """Scan visible StaticText pairs (and Cell rows when needed) for technical metadata."""
-        if self._is_on_camera_player_screen():
-            return
+    def _collect_visible_kv_pairs(
+            self, collected: Dict[str, str], skip_player_check: bool = False
+    ) -> int:
+        """Scan visible StaticText pairs (and Cell rows only when StaticText is empty) for technical metadata."""
+        if not skip_player_check and self._is_on_camera_player_screen():
+            return 0
         with self._fast_probe():
             # 1. Fast single-query pass over StaticText elements with same-row HStack y-alignment
             try:
@@ -358,7 +368,6 @@ class GHPDeviceSettingPage(BasePage):
                         rect_cache[i] = None
                 return rect_cache[i]
 
-            unmatched_key_seen = False
             for idx, (_el, _txt, key) in enumerate(paired_items):
                 if not key:
                     continue
@@ -401,13 +410,11 @@ class GHPDeviceSettingPage(BasePage):
 
                 if chosen_val:
                     collected[key] = chosen_val
-                else:
-                    unmatched_key_seen = True
 
-            # Only query per-Cell children when top-level StaticTexts were absent (unit-test cell mocks)
-            # or a visible key label had no matched value.
-            if paired_items and not unmatched_key_seen:
-                return
+            # Only query per-Cell children when top-level StaticTexts were absent/sparse (unit-test cell mocks),
+            # avoiding dozens of redundant Cell WDA RPCs on real iOS SwiftUI Settings screens.
+            if len(paired_items) >= 2:
+                return len(all_texts)
 
             # 2. Fallback: inspect XCUIElementTypeCell rows
             try:
@@ -430,6 +437,7 @@ class GHPDeviceSettingPage(BasePage):
                     if key and val and val != "?" and self._match_canonical_key(val) is None:
                         if key not in collected or collected[key] in ("", "UNKNOWN", "?"):
                             collected[key] = val
+            return len(all_texts)
 
     def _store_tech_info(self, owner: Any, info: Dict[str, str]) -> None:
         """Persist extracted device technical metadata onto Page, Session, TestCase, and WebDriver."""
@@ -458,49 +466,44 @@ class GHPDeviceSettingPage(BasePage):
         page = GHPDeviceSettingPage._resolve_page(self)
         page._logger.info("Extracting camera technical information from GHP Settings...")
         collected: Dict[str, str] = {}
+        core_keys = ("vendor_name", "model_name", "software_version", "serial_number", "ota_status")
 
-        # Wait briefly for Settings rows to initialize (CameraSettingsView shows ProgressView while loading)
-        deadline = time.time() + 8.0
-        while time.time() < deadline:
-            if page._is_on_camera_player_screen():
-                page._reopen_settings_if_on_player_page()
-            page._collect_visible_kv_pairs(collected)
-            if collected:
-                break
-            with page._fast_probe():
-                try:
-                    any_text = page.driver.find_elements(
-                        AppiumBy.CLASS_NAME, "XCUIElementTypeStaticText"
-                    )
-                    if len(any_text) >= 3:
-                        break
-                except WebDriverException:
-                    pass
-            time.sleep(0.4)
-
-        reopen_attempts = 0
-        unchanged_scrolls = 0
-        for _step in range(max_scrolls):
-            if reopen_attempts < 2 and page._reopen_settings_if_on_player_page():
-                reopen_attempts += 1
-                unchanged_scrolls = 0
-            elif page._is_on_camera_player_screen():
-                break
-
-            page._collect_visible_kv_pairs(collected)
-            # 'Decommission' is the very last section of CameraSettingsView / DeviceDetailsView:
-            # once visible, we have reached the bottom and collected all visible Device Information rows!
-            if page._find_settings_decommission_button() is not None:
-                break
-
-            moved = page._scroll_settings_down_checked()
-            if moved:
-                unchanged_scrolls = 0
-            else:
-                unchanged_scrolls += 1
-                if unchanged_scrolls >= 2:
+        with page._fast_probe():
+            # Wait briefly for Settings rows to initialize (CameraSettingsView shows ProgressView while loading)
+            deadline = time.time() + 8.0
+            while time.time() < deadline:
+                if page._is_on_camera_player_screen():
+                    page._reopen_settings_if_on_player_page()
+                seen_texts = page._collect_visible_kv_pairs(collected, skip_player_check=True)
+                if collected or seen_texts >= 3:
                     break
-        page._collect_visible_kv_pairs(collected)
+                time.sleep(0.4)
+
+            reopen_attempts = 0
+            unchanged_scrolls = 0
+            for _step in range(max_scrolls):
+                if reopen_attempts < 2 and page._reopen_settings_if_on_player_page():
+                    reopen_attempts += 1
+                    unchanged_scrolls = 0
+                elif page._is_on_camera_player_screen():
+                    break
+
+                if not all(k in collected for k in core_keys):
+                    page._collect_visible_kv_pairs(collected, skip_player_check=True)
+                # 'Decommission' is the very last section of CameraSettingsView / DeviceDetailsView:
+                # once visible, we have reached the bottom and collected all visible Device Information rows!
+                if page._find_settings_decommission_button() is not None:
+                    break
+
+                moved = page._scroll_settings_down_checked(skip_prechecks=True)
+                if moved:
+                    unchanged_scrolls = 0
+                else:
+                    unchanged_scrolls += 1
+                    if unchanged_scrolls >= 2:
+                        break
+            if not all(k in collected for k in core_keys):
+                page._collect_visible_kv_pairs(collected, skip_player_check=True)
         page._store_tech_info(self, collected)
 
         page._logger.info(
@@ -810,63 +813,99 @@ class GHPDeviceSettingPage(BasePage):
             exact_labels: Tuple[str, ...],
             substring_keywords: Tuple[str, ...] = (),
     ) -> Optional[WebElement]:
-        """Locate a button inside the SafariViewService WebView content area (excluding browser chrome)."""
+        """Locate a button inside the SafariViewService WebView content area via fast native predicate."""
         _win_w, win_h = self._get_window_dimensions()
         exact_lower = {lbl.lower() for lbl in exact_labels}
-        with self._fast_probe():
-            try:
-                btns = self.driver.find_elements(AppiumBy.CLASS_NAME, "XCUIElementTypeButton")
-            except WebDriverException:
-                btns = []
+        candidates: List[Tuple[int, int, WebElement]] = []
 
-            candidates: List[Tuple[int, WebElement]] = []
-            for btn in btns:
+        def _score_and_collect(elems: Sequence[WebElement],
+                               allow_any_type_penalty: bool = False) -> None:
+            for el in elems:
                 try:
-                    r = btn.rect
+                    r = el.rect
+                    if not isinstance(r, dict):
+                        continue
                     y = float(r.get("y", 0))
                     w = float(r.get("width", 0))
                     h = float(r.get("height", 0))
-                    if w <= 0 or h <= 0:
+                    if w <= 0 or h <= 0 or h > 100 or y < 105 or y > (win_h - 55):
                         continue
-                    # Exclude TopBrowserBar (y < 105) and bottom Safari toolbar (y > win_h - 55)
-                    if y < 105 or y > (win_h - 55):
-                        continue
-                    txt = self._read_text(btn).strip()
+                    txt = self._read_text(el).strip()
                     if not txt:
                         continue
                     low = txt.lower()
                     if any(ck in low for ck in self.WEBVIEW_CANCEL_KEYWORDS):
                         continue
-                    if low in exact_lower:
-                        candidates.append((0, btn))
-                    elif substring_keywords and any(kw.lower() in low for kw in substring_keywords):
-                        candidates.append((1, btn))
-                except (StaleElementReferenceException, WebDriverException):
+                    is_exact = low in exact_lower
+                    if not is_exact:
+                        if "?" in txt or "？" in txt or "。" in txt or len(txt) > 22:
+                            continue
+                        if not (substring_keywords and any(
+                                kw.lower() in low for kw in substring_keywords)):
+                            continue
+                    exact_rank = 0 if is_exact else 1
+                    len_rank = len(txt)
+                    candidates.append((exact_rank, len_rank, el))
+                except (StaleElementReferenceException, WebDriverException, TypeError, ValueError):
                     continue
 
-            if candidates:
-                candidates.sort(key=lambda item: item[0])
-                return candidates[0][1]
-
-            # Fallback if WebKit exposes the action button as Link or Other
-            for cls_name in ("XCUIElementTypeLink", "XCUIElementTypeOther"):
+        def _pick_best() -> Optional[WebElement]:
+            if not candidates:
+                return None
+            if len(candidates) == 1:
+                return candidates[0][2]
+            enriched: List[Tuple[int, int, int, WebElement]] = []
+            for exact_rank, len_rank, el in candidates:
+                type_rank = 1
                 try:
-                    others = self.driver.find_elements(AppiumBy.CLASS_NAME, cls_name)
+                    tp = str(el.get_attribute("type") or "")
+                    if tp in ("XCUIElementTypeButton", "XCUIElementTypeLink"):
+                        type_rank = 0
+                except WebDriverException:
+                    pass
+                enriched.append((exact_rank, type_rank, len_rank, el))
+            enriched.sort(key=lambda item: (item[0], item[1], item[2]))
+            return enriched[0][3]
+
+        def _quote_pred(val: str) -> str:
+            return '"' + val.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+        with self._fast_probe():
+            # 1. Single native iOS Predicate query inside WDA (avoids enumerating hundreds of WebView Other nodes)
+            in_list = ", ".join(_quote_pred(lbl) for lbl in exact_labels)
+            clauses = [f"name IN {{{in_list}}}", f"label IN {{{in_list}}}",
+                       f"value IN {{{in_list}}}"]
+            for kw in substring_keywords:
+                qk = _quote_pred(kw)
+                clauses.append(f"name CONTAINS[c] {qk}")
+                clauses.append(f"label CONTAINS[c] {qk}")
+            pred = (
+                'type IN {"XCUIElementTypeButton", "XCUIElementTypeLink", '
+                '"XCUIElementTypeStaticText", "XCUIElementTypeOther"} '
+                f"AND ({' OR '.join(clauses)})"
+            )
+            try:
+                pred_hits = self.driver.find_elements(IOS_PREDICATE_BY, pred)
+            except WebDriverException:
+                pred_hits = []
+            _score_and_collect(pred_hits)
+            best = _pick_best()
+            if best is not None:
+                return best
+
+            # 2. Targeted fallback for native Button / Link elements only (plus tiny Other mocks <= 20 nodes)
+            for cls_name in ("XCUIElementTypeButton", "XCUIElementTypeLink",
+                             "XCUIElementTypeOther"):
+                try:
+                    elems = self.driver.find_elements(AppiumBy.CLASS_NAME, cls_name)
                 except WebDriverException:
                     continue
-                for el in others:
-                    try:
-                        r = el.rect
-                        y = float(r.get("y", 0))
-                        w = float(r.get("width", 0))
-                        h = float(r.get("height", 0))
-                        if w <= 0 or h <= 0 or h > 100 or y < 200 or y > (win_h - 55):
-                            continue
-                        txt = self._read_text(el).strip()
-                        if txt and txt.lower() in exact_lower:
-                            return el
-                    except (StaleElementReferenceException, WebDriverException):
-                        continue
+                if cls_name == "XCUIElementTypeOther" and len(elems) > 20:
+                    continue
+                _score_and_collect(elems)
+                best = _pick_best()
+                if best is not None:
+                    return best
         return None
 
     def _find_webview_delete_button(self) -> Optional[WebElement]:
@@ -1157,6 +1196,36 @@ class GHPDeviceSettingPage(BasePage):
 
         return None
 
+    def _log_webview_probe_diagnostics(self) -> None:
+        """Log visible buttons/links inside SafariViewService WebView once when Delete button is not found."""
+        _win_w, win_h = self._get_window_dimensions()
+        items: List[str] = []
+        with self._fast_probe():
+            for cls_name in ("XCUIElementTypeButton", "XCUIElementTypeLink",
+                             "XCUIElementTypeStaticText"):
+                try:
+                    elems = self.driver.find_elements(AppiumBy.CLASS_NAME, cls_name)
+                except WebDriverException:
+                    continue
+                for el in elems[:20]:
+                    try:
+                        r = el.rect
+                        y = float(r.get("y", 0)) if isinstance(r, dict) else 0.0
+                        if y < 105 or y > (win_h - 55):
+                            continue
+                        txt = self._read_text(el)
+                        if txt:
+                            items.append(
+                                f"{cls_name.replace('XCUIElementType', '')}('{txt[:40]}',y={int(y)})")
+                    except (StaleElementReferenceException, WebDriverException):
+                        continue
+                    if len(items) >= 10:
+                        break
+                if len(items) >= 10:
+                    break
+        self._logger.info(
+            f"[Decommission WebView Probe] Visible items: {', '.join(items) or '<none>'}")
+
     def _complete_decommission_confirmation_flow(
             self,
             timeout: float = 35.0,
@@ -1175,162 +1244,167 @@ class GHPDeviceSettingPage(BasePage):
         web_signin_accepted = False
         web_signin_accepted_at = 0.0
         webview_seen = False
+        webview_first_seen_at = 0.0
         webview_scroll_check_at = 0.0
+        webview_diag_logged = False
         webview_delete_clicked = False
         webview_delete_clicked_at = 0.0
 
-        while time.time() < deadline:
-            # Step A: Check native Decommission alert or ASWebAuthenticationSession Sign-In alert
-            alert_action = self._try_accept_signin_or_native_decommission_alert()
-            if alert_action == "native_decommission":
-                native_confirmed = True
-                post_native_grace_until = time.time() + 5.5
-                deadline = max(deadline, time.time() + 25.0)
-                continue
-            if alert_action == "web_signin_continue":
-                web_signin_accepted = True
-                web_signin_accepted_at = time.time()
-                deadline = max(deadline, time.time() + 25.0)
-                time.sleep(1.0)
-                continue
+        with self._fast_probe():
+            while time.time() < deadline:
+                # Step A: Check native Decommission alert or ASWebAuthenticationSession Sign-In alert
+                alert_action = self._try_accept_signin_or_native_decommission_alert()
+                if alert_action == "native_decommission":
+                    native_confirmed = True
+                    post_native_grace_until = time.time() + 5.5
+                    deadline = max(deadline, time.time() + 25.0)
+                    continue
+                if alert_action == "web_signin_continue":
+                    web_signin_accepted = True
+                    web_signin_accepted_at = time.time()
+                    deadline = max(deadline, time.time() + 25.0)
+                    time.sleep(1.0)
+                    continue
 
-            # Step B: Check 'preview.home.google.com' removal confirmation WebView
-            if self._is_decommission_webview_open():
-                now = time.time()
-                if not webview_seen:
-                    webview_seen = True
-                    webview_scroll_check_at = now
-                    deadline = max(deadline, now + 25.0)
-                    self._logger.info(
-                        "[Decommission] Detected 'home.google.com' removal confirmation WebView..."
-                    )
-
-                del_btn = self._find_webview_delete_button()
-                if del_btn is not None:
-                    if not webview_delete_clicked or (now - webview_delete_clicked_at) >= 6.0:
-                        btn_txt = self._read_text(del_btn) or "刪除/Delete"
+                # Step B: Check 'preview.home.google.com' removal confirmation WebView
+                if self._is_decommission_webview_open():
+                    now = time.time()
+                    if not webview_seen:
+                        webview_seen = True
+                        webview_first_seen_at = now
+                        webview_scroll_check_at = now
+                        deadline = max(deadline, now + 25.0)
                         self._logger.info(
-                            f"[Decommission] Clicking WebView removal confirmation button '{btn_txt}'..."
+                            "[Decommission] Detected 'home.google.com' removal confirmation WebView..."
                         )
-                        self._click_webview_button_with_tap_fallback(
-                            del_btn, desc=f"WebView '{btn_txt}'"
-                        )
-                        webview_delete_clicked = True
-                        webview_delete_clicked_at = time.time()
-                        deadline = max(deadline, time.time() + 15.0)
-                        time.sleep(1.2)
-                        continue
-                else:
-                    if webview_delete_clicked and (now - webview_delete_clicked_at) >= 3.0:
-                        done_btn = self._find_webview_button_by_labels(
-                            self.WEBVIEW_POST_DELETE_CLOSE_LABELS
-                        )
-                        if done_btn is not None:
-                            done_txt = self._read_text(done_btn) or "Done"
+
+                    del_btn = self._find_webview_delete_button()
+                    if del_btn is not None:
+                        if not webview_delete_clicked or (now - webview_delete_clicked_at) >= 6.0:
+                            btn_txt = self._read_text(del_btn) or "刪除/Delete"
                             self._logger.info(
-                                f"[Decommission] Clicking post-removal WebView button '{done_txt}'..."
+                                f"[Decommission] Clicking WebView removal confirmation button '{btn_txt}'..."
                             )
                             self._click_webview_button_with_tap_fallback(
-                                done_btn, desc=f"WebView '{done_txt}'"
+                                del_btn, desc=f"WebView '{btn_txt}'"
                             )
+                            webview_delete_clicked = True
+                            webview_delete_clicked_at = time.time()
+                            deadline = max(deadline, time.time() + 15.0)
                             time.sleep(1.0)
                             continue
-                    elif not webview_delete_clicked and (now - webview_scroll_check_at) >= 4.0:
-                        self._scroll_settings("down")
-                        webview_scroll_check_at = time.time()
+                    else:
+                        if webview_delete_clicked and (now - webview_delete_clicked_at) >= 2.0:
+                            done_btn = self._find_webview_button_by_labels(
+                                self.WEBVIEW_POST_DELETE_CLOSE_LABELS
+                            )
+                            if done_btn is not None:
+                                done_txt = self._read_text(done_btn) or "Done"
+                                self._logger.info(
+                                    f"[Decommission] Clicking post-removal WebView button '{done_txt}'..."
+                                )
+                                self._click_webview_button_with_tap_fallback(
+                                    done_btn, desc=f"WebView '{done_txt}'"
+                                )
+                                time.sleep(0.8)
+                                continue
+                            # Delete was already clicked and WebView is still dismissing; if gone next check we finish.
+                        elif not webview_delete_clicked:
+                            if not webview_diag_logged and (now - webview_first_seen_at) >= 7.0:
+                                webview_diag_logged = True
+                                self._log_webview_probe_diagnostics()
+                            if (now - webview_scroll_check_at) >= 2.5:
+                                self._scroll_settings("down")
+                                webview_scroll_check_at = time.time()
 
-                time.sleep(0.6)
-                continue
+                    time.sleep(0.5)
+                    continue
 
-            # Step C: WebView is NOT currently on screen — check completion conditions
-            if webview_delete_clicked:
-                time.sleep(0.6)
-                if not self._is_decommission_webview_open() and not self._is_web_signin_alert_open():
-                    self._logger.info(
-                        "[Decommission] 'home.google.com' removal confirmation WebView completed and closed."
-                    )
-                    return True
-                continue
-
-            if web_signin_accepted and not webview_seen:
-                # Waiting for SafariViewService WebView to appear after tapping 'Continue' on Sign-In alert
-                if (time.time() - web_signin_accepted_at) >= 12.0:
-                    self._logger.info(
-                        "[Decommission] Sign-In prompt accepted and no WebView remained open; continuing."
-                    )
-                    return True
-                time.sleep(0.6)
-                continue
-
-            if native_confirmed and not web_signin_accepted and not webview_seen:
-                # Hold briefly after native Decommission alert in case ASWebAuthenticationSession pops up right after
-                if time.time() >= post_native_grace_until:
-                    return True
-                time.sleep(0.5)
-                continue
-
-            # If GHP popped back to Camera Live / Player BEFORE any confirmation alert/WebView opened,
-            # 'Decommission' was either swallowed or interrupted by navigation — bail out fast so caller recovers!
-            if (
-                    not native_confirmed
-                    and not web_signin_accepted
-                    and not webview_seen
-                    and (time.time() - start_ts) >= 1.2
-                    and self._is_on_camera_player_screen()
-            ):
-                self._logger.warning(
-                    "[Decommission] Screen returned to Camera Live / Player before any Decommission "
-                    "confirmation appeared; re-entering Settings / Device Details to retry..."
-                )
-                return False
-
-            # Retry tapping 'Decommission' once if first click only stopped scroll momentum or hit a non-button text
-            if (
-                    not retried_decom_tap
-                    and (time.time() - start_ts) >= 2.0
-            ):
-                live_btn = self._find_settings_decommission_button()
-                if live_btn is not None:
-                    live_rect = decom_btn_rect
-                    try:
-                        r_now = live_btn.rect
-                        if isinstance(r_now, dict) and float(r_now.get("width", 0)) > 0:
-                            live_rect = r_now
-                    except WebDriverException:
-                        pass
-                    if live_rect:
-                        retried_decom_tap = True
-                        cx = int(live_rect["x"] + live_rect["width"] / 2)
-                        cy = int(live_rect["y"] + live_rect["height"] / 2)
+                # Step C: WebView is NOT currently on screen — check completion conditions
+                if webview_delete_clicked:
+                    time.sleep(0.5)
+                    if not self._is_decommission_webview_open() and not self._is_web_signin_alert_open():
                         self._logger.info(
-                            f"[Decommission] Retrying tap on 'Decommission' button at ({cx}, {cy})..."
+                            "[Decommission] 'home.google.com' removal confirmation WebView completed and closed."
                         )
+                        return True
+                    continue
+
+                if web_signin_accepted and not webview_seen:
+                    if (time.time() - web_signin_accepted_at) >= 12.0:
+                        self._logger.info(
+                            "[Decommission] Sign-In prompt accepted and no WebView remained open; continuing."
+                        )
+                        return True
+                    time.sleep(0.6)
+                    continue
+
+                if native_confirmed and not web_signin_accepted and not webview_seen:
+                    if time.time() >= post_native_grace_until:
+                        return True
+                    time.sleep(0.5)
+                    continue
+
+                if (
+                        not native_confirmed
+                        and not web_signin_accepted
+                        and not webview_seen
+                        and (time.time() - start_ts) >= 1.2
+                        and self._is_on_camera_player_screen()
+                ):
+                    self._logger.warning(
+                        "[Decommission] Screen returned to Camera Live / Player before any Decommission "
+                        "confirmation appeared; re-entering Settings / Device Details to retry..."
+                    )
+                    return False
+
+                if (
+                        not retried_decom_tap
+                        and (time.time() - start_ts) >= 2.0
+                ):
+                    live_btn = self._find_settings_decommission_button()
+                    if live_btn is not None:
+                        live_rect = decom_btn_rect
                         try:
-                            self.driver.execute_script("mobile: tap", {"x": cx, "y": cy})
+                            r_now = live_btn.rect
+                            if isinstance(r_now, dict) and float(r_now.get("width", 0)) > 0:
+                                live_rect = r_now
                         except WebDriverException:
                             pass
-                        time.sleep(0.8)
-                        continue
+                        if live_rect:
+                            retried_decom_tap = True
+                            cx = int(live_rect["x"] + live_rect["width"] / 2)
+                            cy = int(live_rect["y"] + live_rect["height"] / 2)
+                            self._logger.info(
+                                f"[Decommission] Retrying tap on 'Decommission' button at ({cx}, {cy})..."
+                            )
+                            try:
+                                self.driver.execute_script("mobile: tap", {"x": cx, "y": cy})
+                            except WebDriverException:
+                                pass
+                            time.sleep(0.8)
+                            continue
 
-            time.sleep(0.5)
+                time.sleep(0.5)
 
+        if webview_seen and not webview_delete_clicked:
+            return False
         return native_confirmed or webview_delete_clicked
 
     def _return_to_devices_tab_after_decommission(self, wait_seconds: float = 12.0) -> None:
         """Wait for Decommission RPC / WebView to complete and navigate back to the Devices tab if needed."""
         deadline = time.time() + wait_seconds
-        while time.time() < deadline:
-            if self._is_web_signin_alert_open() or self._is_decommission_webview_open():
-                self._complete_decommission_confirmation_flow(timeout=25.0)
-                continue
-            with self._fast_probe():
+        with self._fast_probe():
+            while time.time() < deadline:
+                if self._is_web_signin_alert_open() or self._is_decommission_webview_open():
+                    self._complete_decommission_confirmation_flow(timeout=25.0)
+                    continue
                 try:
                     bars = self.driver.find_elements(IOS_CLASS_CHAIN_BY, "**/XCUIElementTypeTabBar")
                     if any(b.is_displayed() for b in bars):
                         return
                 except WebDriverException:
                     pass
-                # Wait while Decommission alert / spinner is still running
                 try:
                     alerts = self.driver.find_elements(IOS_PREDICATE_BY,
                                                        self.ALERT_CONTAINER_PREDICATE)
@@ -1339,7 +1413,6 @@ class GHPDeviceSettingPage(BasePage):
                         continue
                 except WebDriverException:
                     pass
-                # If Decommission button is gone (left Settings) or Back/Close button is shown, navigate back
                 if self._find_settings_decommission_button() is None:
                     try:
                         nav_btns = self.driver.find_elements(IOS_PREDICATE_BY,
@@ -1350,7 +1423,7 @@ class GHPDeviceSettingPage(BasePage):
                                 break
                     except WebDriverException:
                         pass
-            time.sleep(0.8)
+                time.sleep(0.8)
 
     def _open_device_details_fallback_for_decommission(
             self, owner: Any = None
