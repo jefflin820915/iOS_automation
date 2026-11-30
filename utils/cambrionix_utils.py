@@ -37,7 +37,26 @@ DEFAULT_REMOTE_LOG_COMMAND = "catch_log"
 DEFAULT_REMOTE_STOP_COMMAND = "pkill -f catch_log"
 DEFAULT_LIVE_DURATION_SECONDS = 60.0
 
-_REMOTE_PATH_EXPORT = 'PATH="$HOME/.local/bin:/usr/local/bin:/usr/sbin:/sbin:$PATH"'
+_REMOTE_PATH_EXPORT = (
+    '[ -f "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1 || true; '
+    'for _d in "$HOME/.local/bin" "$HOME/bin" "$HOME/venv/bin" "$HOME/.venv/bin" '
+    '"$HOME/gdm/bin" "$HOME/gazoo/bin" "$HOME/gazoo/venv/bin" "$HOME/.pyenv/shims" '
+    '"$HOME/platform-tools" "$HOME/Android/Sdk/platform-tools" /usr/local/bin /usr/sbin /sbin; do '
+    '[ -d "$_d" ] && PATH="$_d:$PATH"; '
+    'done; '
+    'if ! command -v gdm >/dev/null 2>&1; then '
+    'for _cand in "$HOME"/*/bin/gdm "$HOME"/*/*/bin/gdm "$HOME"/.*/*/bin/gdm '
+    '"$HOME"/.*/bin/gdm /opt/*/bin/gdm /opt/*/*/bin/gdm; do '
+    '[ -x "$_cand" ] && PATH="${_cand%/*}:$PATH" && break; '
+    'done; '
+    'fi; '
+    'if ! command -v adb >/dev/null 2>&1; then '
+    'for _cand in "$HOME"/*/platform-tools/adb "$HOME"/*/bin/adb "$HOME"/*/*/bin/adb; do '
+    '[ -x "$_cand" ] && PATH="${_cand%/*}:$PATH" && break; '
+    'done; '
+    'fi; '
+    'export PATH'
+)
 
 # Cambrionix `state` CSV lines look like:
 #   "1, 0000, O, 0000, 0, x, 0.00"
@@ -60,6 +79,7 @@ class CambrionixUtils:
     _active_pre_poweroff_hooks: List[Callable[[], None]] = []
     _hook_lock = threading.Lock()
     _last_powered_off_iteration: Optional[int] = None
+    _discovered_remote_bin_dirs: List[str] = []
 
     @classmethod
     def reset_runtime_state(cls) -> None:
@@ -67,6 +87,7 @@ class CambrionixUtils:
         with cls._hook_lock:
             cls._active_pre_poweroff_hooks.clear()
         cls._last_powered_off_iteration = None
+        cls._discovered_remote_bin_dirs = []
 
     @classmethod
     def register_pre_poweroff_hook(cls, hook: Callable[[], None]) -> None:
@@ -527,6 +548,53 @@ class CambrionixUtils:
         return cmd
 
     @classmethod
+    def build_remote_env_prefix(cls) -> str:
+        """Build shell prefix that resolves Pi PATH (including venvs / platform-tools / cached dirs)."""
+        extra_dirs: List[str] = []
+        custom_gdm = str(getattr(constants, "CAMBRIONIX_GDM_BIN", "") or "").strip()
+        if custom_gdm and "/" in custom_gdm:
+            extra_dirs.append(os.path.dirname(custom_gdm))
+        for d in cls._discovered_remote_bin_dirs:
+            if d and d not in extra_dirs:
+                extra_dirs.append(d)
+        if not extra_dirs:
+            return _REMOTE_PATH_EXPORT
+        extra_path = ":".join(shlex.quote(d) for d in extra_dirs)
+        return f"{_REMOTE_PATH_EXPORT}; PATH={extra_path}:$PATH; export PATH"
+
+    @classmethod
+    def _discover_remote_tool_dirs(
+            cls,
+            host: Optional[str] = None,
+            password: Optional[str] = None,
+            timeout: float = 15.0,
+    ) -> List[str]:
+        """Probe the Raspberry Pi for `gdm` / `adb` locations across nested virtualenvs / /opt."""
+        probe_cmd = (
+            'find "$HOME" /opt /usr/local -maxdepth 6 '
+            '\\( -name gdm -o -name adb \\) \\( -type f -o -type l \\) '
+            '2>/dev/null | head -n 10'
+        )
+        ssh_cmd = cls.build_ssh_base_cmd(host=host, password=password) + [probe_cmd]
+        rc, out = cls._run_remote_process(ssh_cmd, password=password, timeout=timeout)
+        if rc != 0 and not out:
+            return []
+        found_dirs: List[str] = []
+        for raw_line in (out or "").splitlines():
+            path = raw_line.strip()
+            if path.startswith("/") and (path.endswith("/gdm") or path.endswith("/adb")):
+                d = os.path.dirname(path)
+                if d and d not in found_dirs:
+                    found_dirs.append(d)
+        for d in found_dirs:
+            if d not in cls._discovered_remote_bin_dirs:
+                cls._discovered_remote_bin_dirs.append(d)
+        if found_dirs:
+            logger.info(
+                f"[CAMBRIONIX] Discovered remote Raspberry Pi tool bin dir(s): {found_dirs}")
+        return found_dirs
+
+    @classmethod
     def run_ssh_command(
             cls,
             remote_command: str,
@@ -536,9 +604,16 @@ class CambrionixUtils:
     ) -> Tuple[Optional[int], str]:
         """Run a shell command on the Raspberry Pi over SSH and return `(returncode, output)`."""
         cmd_timeout = timeout if timeout is not None else cls.get_ssh_timeout_s()
-        wrapped = f"{_REMOTE_PATH_EXPORT}; {remote_command}"
+        wrapped = f"{cls.build_remote_env_prefix()}; {remote_command}"
         ssh_cmd = cls.build_ssh_base_cmd(host=host, password=password) + [wrapped]
         rc, out = cls._run_remote_process(ssh_cmd, password=password, timeout=cmd_timeout)
+        if rc == 127 or "command not found" in (out or "").lower():
+            prev_cached = list(cls._discovered_remote_bin_dirs)
+            discovered = cls._discover_remote_tool_dirs(host=host, password=password)
+            if discovered and set(discovered) - set(prev_cached):
+                wrapped_retry = f"{cls.build_remote_env_prefix()}; {remote_command}"
+                ssh_retry = cls.build_ssh_base_cmd(host=host, password=password) + [wrapped_retry]
+                rc, out = cls._run_remote_process(ssh_retry, password=password, timeout=cmd_timeout)
         return rc, out
 
     @classmethod
@@ -893,7 +968,7 @@ class RemotePiDeviceLogCollector:
         quoted_cmd = shlex.quote(self.shell_command)
         # Write wrapper script PID so stop_stream kills only this capture loop (multi-terminal safe).
         return (
-            f"{_REMOTE_PATH_EXPORT}; "
+            f"{CambrionixUtils.build_remote_env_prefix()}; "
             f"mkdir -p {quoted_dir} && : > {quoted_log} && echo $$ > {quoted_pid}; "
             f"trap 'exit 0' TERM INT; "
             f"while true; do "
