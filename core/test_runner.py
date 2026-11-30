@@ -43,6 +43,11 @@ try:
 except ImportError:  # pragma: no cover - fallback when testcase is partially mocked
     TestATTHome = None  # type: ignore[assignment]
 from utils import logging_utils
+from utils.cambrionix_utils import (
+    CambrionixUtils,
+    RemotePiDeviceLogCollector,
+    make_remote_log_path,
+)
 from utils.drive_uploader import DriveUploader
 from utils.environment_utils import log_all_version_information, get_wifi_information
 from utils.screen_recorder import ScreenRecorder
@@ -141,6 +146,12 @@ class MultiProjectTestRunner:
         self.pairing_codes: List[str] = self._normalize_str_list(pairing_code)
         self.adb_serials: List[str] = self._normalize_str_list(adb_serial)
         self.plug_names: List[str] = self._normalize_str_list(plug_name)
+
+        self._cambrionix_test_ports: List[int] = CambrionixUtils.get_all_configured_ports(
+            self.device_names or None
+        )
+        self._active_cambrionix_device: Optional[str] = None
+        self._active_cambrionix_iteration: Optional[int] = None
 
         self._multi_session_requested: bool = any(
             v is not None for v in (udid, wda_port, mjpeg_port, ios_version, appium_url)
@@ -916,15 +927,113 @@ class MultiProjectTestRunner:
             }
         return None
 
+    def _is_cambrionix_active_for_app(
+            self,
+            app_name: Optional[str],
+            device_name: Optional[str] = None,
+    ) -> bool:
+        """Return True when Cambrionix power orchestration should run for `app_name` / `device_name`."""
+        if not CambrionixUtils.is_cambrionix_reset_enabled():
+            return False
+        if (app_name or "").strip().lower() == "att":
+            return False
+        if device_name and CambrionixUtils.resolve_ports_for_device(device_name):
+            return True
+        if self._cambrionix_test_ports:
+            return True
+        targets: Optional[List[str]] = [device_name] if device_name else (self.device_names or None)
+        return CambrionixUtils.has_configured_ports(targets)
+
+    def _cambrionix_ensure_all_ports_off(self) -> None:
+        """Verify all test devices' Cambrionix ports are powered OFF before Run 1 begins."""
+        if not CambrionixUtils.is_cambrionix_reset_enabled():
+            return
+        if not any((a or "").strip().lower() != "att" for a in self.app_names):
+            return
+        ports = self._cambrionix_test_ports or CambrionixUtils.get_all_configured_ports(
+            self.device_names or None
+        )
+        if not ports:
+            return
+        logger.info(
+            f"[CAMBRIONIX] Pre-session check: ensuring all test device port(s) {ports} are powered OFF..."
+        )
+        ok = CambrionixUtils.ensure_ports_off(ports, context="pre-session initialization")
+        if not ok:
+            logger.warning(
+                f"[CAMBRIONIX] Pre-session port power-off check reported failures for port(s) {ports}."
+            )
+
+    def _wait_cambrionix_boot(self, boot_wait_s: float) -> None:
+        """Wait for camera boot after Cambrionix power-on while keeping WDA responsive."""
+        wait_s = max(0.0, float(boot_wait_s))
+        if wait_s <= 0:
+            return
+        logger.info(f"[CAMBRIONIX] Waiting {wait_s:.1f}s for camera to boot...")
+        deadline = time.time() + wait_s
+        last_hb = time.time()
+        while time.time() < deadline:
+            remaining = deadline - time.time()
+            time.sleep(min(2.0, max(0.05, remaining)))
+            if self.driver is not None and (time.time() - last_hb) >= 12.0:
+                try:
+                    self.driver.current_package  # lightweight WDA heartbeat without changing app
+                except Exception:
+                    try:
+                        _ = self.driver.window_size
+                    except Exception:
+                        pass
+                last_hb = time.time()
+
     def _start_device_log(
             self,
             device: Optional[str],
             case_main_log_dir: str,
             current_ts: str,
             adb_serial_override: Optional[str] = None,
+            iteration: Optional[int] = None,
     ) -> Optional[str]:
-        """Start extra device-side log capture (e.g. `adb shell catch_log`) for configured devices."""
+        """Start extra device-side log capture (Pi SSH or local ADB `catch_log`) for configured devices."""
         cfg = self._device_log_config_for(device, adb_serial_override=adb_serial_override)
+        use_remote_pi = CambrionixUtils.is_remote_device_log_enabled() and (
+                CambrionixUtils.is_cambrionix_reset_enabled()
+                and (
+                        bool(CambrionixUtils.resolve_ports_for_device(device))
+                        or bool(self._cambrionix_test_ports)
+                        or bool(getattr(constants, "CAMBRIONIX_FORCE_SSH", False))
+                )
+        )
+        serial = str((cfg or {}).get("adb_serial") or adb_serial_override or "").strip()
+        shell_cmd = str((cfg or {}).get("shell_command") or "catch_log").strip()
+        stop_shell = str((cfg or {}).get("stop_shell_command") or "pkill -f catch_log").strip()
+        suffix = str((cfg or {}).get("file_suffix") or "camera").strip()
+        reconnect_s = float((cfg or {}).get("reconnect_timeout_s", 300))
+
+        if use_remote_pi:
+            log_path = os.path.join(case_main_log_dir, f"LOG_{current_ts}_{suffix}.log")
+            remote_path = make_remote_log_path(device, iteration, current_ts)
+            collector = RemotePiDeviceLogCollector(
+                local_output_path=log_path,
+                remote_log_path=remote_path,
+                adb_serial=serial,
+                shell_command=shell_cmd,
+                stop_shell_command=stop_shell,
+                reconnect_timeout_s=reconnect_s,
+                label=f"RemotePiDeviceLog:{suffix}",
+            )
+            try:
+                collector.start()
+            except Exception as e:
+                logger.warning(
+                    f"[DEVICE LOG] Failed to start remote Pi capture for '{device}': {e}")
+                return None
+            self.device_log_collector = collector  # type: ignore[assignment]
+            logger.info(
+                f"[DEVICE LOG] '{device}': capturing `adb shell {shell_cmd}` on Raspberry Pi -> "
+                f"{remote_path} (SCP to {log_path} on FAIL)"
+            )
+            return remote_path
+
         if not cfg:
             return None
         adb = shutil.which("adb")
@@ -932,11 +1041,7 @@ class MultiProjectTestRunner:
             logger.warning(
                 f"[DEVICE LOG] 'adb' not found in PATH; skipping device log for '{device}'.")
             return None
-        serial = str(cfg.get("adb_serial") or "").strip()
         base = [adb] + (["-s", serial] if serial else [])
-        shell_cmd = str(cfg.get("shell_command") or "catch_log").strip()
-        stop_shell = str(cfg.get("stop_shell_command") or "").strip()
-        suffix = str(cfg.get("file_suffix") or "device").strip()
         log_path = os.path.join(case_main_log_dir, f"LOG_{current_ts}_{suffix}.log")
         collector = DeviceLogCollector(
             output_path=log_path,
@@ -956,12 +1061,18 @@ class MultiProjectTestRunner:
         logger.info(f"[DEVICE LOG] '{device}': capturing `adb shell {shell_cmd}` -> {log_path}")
         return log_path
 
-    def _stop_device_log(self) -> None:
-        """Stop the extra device-side log capture if running."""
+    def _stop_device_log(self, keep_log: bool = True) -> None:
+        """Stop device-side log capture. For remote Pi capture, SCP on failure (`keep_log=True`) or delete on PASS."""
         if not self.device_log_collector:
             return
         try:
-            self.device_log_collector.stop()
+            if isinstance(self.device_log_collector, RemotePiDeviceLogCollector):
+                saved_path = self.device_log_collector.stop(keep_log=keep_log)
+                if saved_path and os.path.isfile(
+                        saved_path) and saved_path not in self.device_log_file_paths:
+                    self.device_log_file_paths.append(saved_path)
+            else:
+                self.device_log_collector.stop()
         except Exception as e:
             logger.warning(f"[DEVICE LOG] Failed to stop capture: {e}")
         finally:
@@ -1208,7 +1319,22 @@ class MultiProjectTestRunner:
             self.driver.quit()
         if self.syslog_collector:
             self.syslog_collector.stop()
-        self._stop_device_log()  # [DEVICE LOG]
+        self._stop_device_log(keep_log=True)  # [DEVICE LOG]
+        if (
+                self._active_cambrionix_device
+                and CambrionixUtils.is_cambrionix_reset_enabled()
+                and not CambrionixUtils.was_iteration_powered_off(self._active_cambrionix_iteration)
+        ):
+            try:
+                CambrionixUtils.power_off_device(
+                    self._active_cambrionix_device,
+                    reason="session teardown",
+                    notify_log_hooks=True,
+                )
+            except Exception as pwr_err:
+                logger.warning(f"[CAMBRIONIX] Teardown power_off error: {pwr_err}")
+        self._active_cambrionix_device = None
+        self._active_cambrionix_iteration = None
         for s_dir in list(
                 dict.fromkeys(list(self._app_session_dirs.values()) + [constants.SESSION_LOG_DIR])):
             for extra in [os.path.join(s_dir, "Main log"), os.path.join(s_dir, "Additional log")]:
@@ -1266,6 +1392,7 @@ class MultiProjectTestRunner:
         session_start_time = time.time()
         try:
             self.setup()
+            self._cambrionix_ensure_all_ports_off()
             app_suites: Dict[str, Tuple[Any, List[Type]]] = {}
             prev_app: Optional[str] = None
             last_failed_app: Optional[str] = None
@@ -1385,13 +1512,34 @@ class MultiProjectTestRunner:
                                                             f"LOG_{current_ts}_syslog.log")
                             self.syslog_collector = SyslogCollector(self.udid, case_syslog_path)
                             self.syslog_collector.start()
+                        self._preflight_heal_wda_and_dismiss_system_modals(current_app)
+                        cambrionix_active = self._is_cambrionix_active_for_app(current_app,
+                                                                               current_device)
+                        if cambrionix_active:
+                            CambrionixUtils.clear_iteration_powered_off(iteration)
+                            self._active_cambrionix_device = current_device
+                            self._active_cambrionix_iteration = iteration
+                            all_test_ports = self._cambrionix_test_ports or CambrionixUtils.get_all_configured_ports(
+                                self.device_names or None
+                            )
+                            power_on_ok, _ = CambrionixUtils.power_on_device(
+                                current_device,
+                                all_test_ports=all_test_ports,
+                                boot_wait_s=0.0,
+                            )
+                            if not power_on_ok:
+                                logger.warning(
+                                    f"[CAMBRIONIX] [Iter #{iteration}] Failed powering on '{current_device}'; continuing..."
+                                )
                         self._start_device_log(
                             current_device,
                             case_main_log_dir,
                             current_ts,
                             adb_serial_override=current_adb_serial,
+                            iteration=iteration,
                         )
-                        self._preflight_heal_wda_and_dismiss_system_modals(current_app)
+                        if cambrionix_active:
+                            self._wait_cambrionix_boot(CambrionixUtils.get_boot_wait_s())
                         screen_recorder = ScreenRecorder(output_dir=case_additional_log_dir)
                         if self.driver:
                             try:
@@ -1504,7 +1652,20 @@ class MultiProjectTestRunner:
                                 if case_syslog_path and os.path.exists(case_syslog_path):
                                     self.syslog_file_paths.append(case_syslog_path)
                                 self.syslog_collector = None
-                            self._stop_device_log()  # [DEVICE LOG]
+                            if cambrionix_active and not CambrionixUtils.was_iteration_powered_off(
+                                    iteration):
+                                logger.info(
+                                    f"[CAMBRIONIX] [Iter #{iteration}] Ensuring '{current_device}' port is powered OFF..."
+                                )
+                                CambrionixUtils.power_off_device(
+                                    current_device,
+                                    reason="runner iteration cleanup",
+                                    notify_log_hooks=True,
+                                )
+                                CambrionixUtils.mark_iteration_powered_off(iteration)
+                            self._active_cambrionix_device = None
+                            self._active_cambrionix_iteration = None
+                            self._stop_device_log(keep_log=(test_status != "PASS"))  # [DEVICE LOG]
                             app_ver_map = self._app_versions.setdefault(
                                 current_app, self._default_versions_for_app(current_app)
                             )

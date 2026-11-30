@@ -697,19 +697,45 @@ class GHACommissioningPageObject(BasePage):
         except Exception as e:
             self._logger.warning(f"[Recovery] Dismiss step error: {e}")
         device = getattr(self, "_cm_reset_device_name", "") or ""  # [DEVICE RESET]
+        sess = getattr(self, "session", None) or self
         remove_msg = ""
         if remove_paired_device:
             removed = self._cm_remove_paired_device(device)
             remove_msg = f" Remove paired device: {'SUCCESS' if removed else 'FAILED'}."
-        method = DeviceResetUtils.describe(device)
-        try:
-            reset_ok = DeviceResetUtils.reset_device(
-                device, smart_plug_reset=self.power_cycle_smart_plug,
-                reason="commissioning recovery"
-            )
-        except Exception as e:
-            self._logger.warning(f"[Recovery] {method} step error: {e}")
-            reset_ok = False
+            if removed and hasattr(sess, "__dict__"):
+                try:
+                    sess._device_removed_in_emergency = True
+                except Exception:
+                    pass
+        from utils.cambrionix_utils import CambrionixUtils
+
+        if CambrionixUtils.is_cambrionix_reset_enabled():
+            method = "Cambrionix Power-Off"
+            try:
+                reset_ok = CambrionixUtils.power_off_device(
+                    device, reason="commissioning recovery", notify_log_hooks=True
+                )
+                CambrionixUtils.mark_iteration_powered_off(
+                    getattr(self, "iteration", None) or getattr(sess, "iteration", None)
+                )
+            except Exception as e:
+                self._logger.warning(f"[Recovery] {method} step error: {e}")
+                reset_ok = False
+        else:
+            method = DeviceResetUtils.describe(device)
+            try:
+                reset_ok = DeviceResetUtils.reset_device(
+                    device, smart_plug_reset=self.power_cycle_smart_plug,
+                    reason="commissioning recovery"
+                )
+            except Exception as e:
+                self._logger.warning(f"[Recovery] {method} step error: {e}")
+                reset_ok = False
+        if hasattr(sess, "__dict__"):
+            try:
+                sess._device_reset_done_in_run = True
+            except Exception:
+                pass
         return f"FATAL: {reason}.{remove_msg} {method}: {'SUCCESS' if reset_ok else 'FAILED'}."
 
     @staticmethod

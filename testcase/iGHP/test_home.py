@@ -62,7 +62,7 @@ class TestGHPHome(BaseTestCase):
                             f"[Post-Test Cleanup] Emergency UI removal warning: {rem_err}")
                 logger.warning(
                     "[Post-Test Cleanup] iGHP test failed before live/remove stage; "
-                    "running Smart Plug power-cycle + ADB factory reset..."
+                    "running post-test hardware reset..."
                 )
                 try:
                     ghp_session.GHPSession.reset_target_device(self, reason="test failure cleanup")

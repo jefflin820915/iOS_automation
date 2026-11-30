@@ -744,3 +744,43 @@ class GHADevicePage(BasePage):
             f"Failed to enter device page for '{device_name}' after {max_retries} attempts.")
         raise AssertionError(
             f"Failed to enter device page for '{device_name}' after {max_retries} attempts.")
+
+    def verify_device_removed_from_home(
+            self,
+            device_name: str,
+            max_scrolls: int = 5,
+            timeout: float = 10.0,
+    ) -> bool:
+        """Verify that `device_name` is no longer present on GHA 'All devices' after removal."""
+        target = str(device_name or "").strip()
+        if not target:
+            return True
+        self._logger.info(
+            f"Confirming device '{target}' is removed from GHA Home ('All devices')...")
+        deadline = time.time() + max(0.0, float(timeout))
+        while True:
+            try:
+                GHADevicePage._ensure_on_all_devices_tab(self)
+                found = bool(self._is_target_device_visible_on_screen(target))
+                if not found:
+                    self._swipe_up_to_top()
+                    found = bool(self._is_target_device_visible_on_screen(target))
+                if not found:
+                    for _ in range(max_scrolls):
+                        self._swipe_down_page()
+                        if self._is_target_device_visible_on_screen(target):
+                            found = True
+                            break
+            except Exception as exc:
+                self._logger.warning(
+                    f"[Decommission Verify] Error polling GHA Home for '{target}': {exc}")
+                found = False
+            if not found:
+                self._logger.info(f"Confirmed device '{target}' is removed from GHA Home.")
+                return True
+            if time.time() >= deadline:
+                msg = f"Device '{target}' still present on GHA Home after removal verification ({timeout}s)."
+                self._logger.error(msg)
+                BasePage.capture_failure_screenshot(self.driver, reason=msg, force=False, lock=True)
+                raise AssertionError(msg)
+            time.sleep(min(2.0, max(0.2, deadline - time.time())))

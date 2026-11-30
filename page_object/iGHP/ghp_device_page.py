@@ -683,3 +683,42 @@ class GHPDevicePage(BasePage):
         page._logger.error(msg)
         BasePage.capture_failure_screenshot(page.driver, reason=msg, force=False, lock=True)
         raise AssertionError(msg)
+
+    def verify_device_removed_from_home(
+            self,
+            device_name: Optional[str] = None,
+            max_scrolls: int = 4,
+            timeout: float = 10.0,
+    ) -> bool:
+        """Verify that `device_name` is no longer present on the GHP Devices tab after decommission."""
+        page = GHPDevicePage._resolve_page(self)
+        target = str(device_name or getattr(self, "device_name", "") or "").strip()
+        if not target:
+            return True
+        page._logger.info(f"Confirming device '{target}' is removed from GHP Home (Devices tab)...")
+        deadline = time.time() + max(0.0, float(timeout))
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                page.go_to_tab("Devices")
+                if attempt > 1:
+                    page._pull_down_to_refresh_devices()
+                hit = page._locate_device_tile_with_scroll(target, max_scrolls=max_scrolls)
+            except Exception as exc:
+                page._logger.warning(
+                    f"[Decommission Verify] Error polling GHP Devices tab for '{target}': {exc}")
+                hit = None
+            if hit is None:
+                page._logger.info(f"Confirmed device '{target}' is removed from GHP Home.")
+                return True
+            if time.time() >= deadline:
+                _tile, title, status = hit
+                msg = (
+                    f"Device '{title or target}' (status='{status}') still present on GHP Home "
+                    f"after decommission verification ({timeout}s)."
+                )
+                page._logger.error(msg)
+                BasePage.capture_failure_screenshot(page.driver, reason=msg, force=False, lock=True)
+                raise AssertionError(msg)
+            time.sleep(min(2.0, max(0.2, deadline - time.time())))

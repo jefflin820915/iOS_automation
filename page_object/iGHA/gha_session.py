@@ -10,6 +10,7 @@ from appium.webdriver.common.appiumby import AppiumBy
 from appium.webdriver.webdriver import WebDriver
 from common import constants
 from common.base_page import BasePage
+from utils.cambrionix_utils import CambrionixUtils
 from page_object.iGHA.gha_account_picker import GHAAccountPicker
 from page_object.iGHA.gha_add_device_page import GHAAddDevicePage
 from page_object.iGHA.gha_add_page import GHAAddPage
@@ -851,17 +852,36 @@ class GHASession:
         return stop_event
 
     def reset_target_device(self, reason: str = "post-test cleanup") -> bool:
-        """Reset devices at post-test cleanup by executing BOTH Smart plug power-cycle AND ADB factory reset.
-        Does not branch by device_name: every test cleanup runs:
-        1. GHACommissioningPageObject.power_cycle_smart_plug(self) (plug on/off)
-        2. stop_gha() while WDA is active + 15s WDA keep-alive heartbeat during ADB reset
-        3. DeviceResetUtils.adb_factory_reset(...) (`ftsmisc -s reboot_mode factory_reset; reboot -f`)
-        Args:
-            reason: Short context for the log (e.g. 'post-test cleanup').
-        Returns:
-            True if both reset steps succeeded.
+        """Reset devices at post-test cleanup.
+
+        When `CambrionixUtils.is_cambrionix_reset_enabled()` is True (default), stops GHA
+        and cuts power to the target device's Cambrionix port(s) instead of running
+        Smart Plug power-cycle + ADB factory reset.
         """
         device = str(getattr(self, "device_name", "") or "ALL")
+        sess = GHASession._resolve_session(self)
+        sess._device_reset_done_in_run = True
+        if CambrionixUtils.is_cambrionix_reset_enabled():
+            self._logger.info(
+                f"[Device Reset] '{device}' -> Cambrionix power_off ({reason or 'n/a'})"
+            )
+            try:
+                if self.stop_gha():
+                    self._gha_stopped_in_cleanup = True
+            except Exception:
+                pass
+            power_ok = CambrionixUtils.power_off_device(
+                device,
+                reason=reason or "post-test cleanup",
+                notify_log_hooks=True,
+            )
+            CambrionixUtils.mark_iteration_powered_off(getattr(self, "iteration", None))
+            self._logger.info(
+                f"[Device Reset] Result for '{device}' ({reason or 'n/a'}): "
+                f"cambrionix_power_off={'SUCCESS' if power_ok else 'FAILED'}."
+            )
+            return power_ok
+
         self._logger.info(
             f"[Device Reset] '{device}' -> Smart plug power-cycle + ADB factory reset ({reason or 'n/a'})"
         )
@@ -1418,9 +1438,28 @@ class GHASession:
                     if remove_error is None:
                         try:
                             self.refresh_gha_devices()
+                            verify_name = str(
+                                getattr(self, "resolved_device_name", None)
+                                or getattr(self, "device_name", "")
+                                or ""
+                            ).strip()
+                            if verify_name and hasattr(GHADevicePage,
+                                                       "verify_device_removed_from_home"):
+                                GHADevicePage.verify_device_removed_from_home(self, verify_name)
+                        except AssertionError as verify_exc:
+                            remove_error = verify_exc
+                            if main_error is None and hasattr(BasePage,
+                                                              "capture_failure_screenshot"):
+                                BasePage.capture_failure_screenshot(
+                                    self.driver,
+                                    reason=f"Remove device confirmation failure: {verify_exc}",
+                                    force=True,
+                                    lock=True,
+                                )
+                            self._logger.error(f"[Post-Test Cleanup] {verify_exc}")
                         except Exception as refresh_exc:
                             self._logger.warning(
-                                f"[Post-Test Cleanup] Refresh GHA devices failed: {refresh_exc}")
+                                f"[Post-Test Cleanup] Refresh / verify GHA devices failed: {refresh_exc}")
             finally:
                 GHASession.reset_target_device(self, reason="post-test cleanup")
             if remove_error is not None and main_error is None:

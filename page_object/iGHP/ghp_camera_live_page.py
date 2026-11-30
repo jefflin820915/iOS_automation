@@ -625,12 +625,14 @@ class GHPCameraLivePage(BasePage):
 
     def verify_camera_live_stream(
             self,
-            duration_seconds: float = 30.0,
+            duration_seconds: Optional[float] = None,
             max_retries: int = 20,
             check_interval: float = 1.0,
             exit_on_pass: bool = True,
     ) -> bool:
         """Continuously observe GHP camera live stream for `duration_seconds`, auto-clicking Retry if needed."""
+        if duration_seconds is None:
+            duration_seconds = float(getattr(constants, "LIVE_STREAM_DURATION_SECONDS", 60.0))
         page = GHPCameraLivePage._resolve_page(self)
         page._logger.info(
             f"Starting GHP Camera Live stream verification (Target: {int(duration_seconds)}s, Max Retries: {max_retries})..."

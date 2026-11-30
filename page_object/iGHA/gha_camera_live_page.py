@@ -824,14 +824,14 @@ class GHACameraLivePage(BasePage):
 
     def verify_camera_live_stream(
             self,
-            duration_seconds: float = 30.0,
+            duration_seconds: Optional[float] = None,
             max_retries: int = 20,
             check_interval: float = 1.0,
             exit_on_pass: bool = True
     ) -> bool:
         """Continuously observe camera live stream for duration_seconds, auto-clicking Retry if needed.
         Args:
-            duration_seconds (float): Total seconds to continuously verify live stream (e.g. 30.0s).
+            duration_seconds (Optional[float]): Total seconds to continuously verify live stream (defaults to constants.LIVE_STREAM_DURATION_SECONDS or 60.0s).
             max_retries (int): Maximum allowable Retry clicks before failing. Defaults to 20.
             check_interval (float): Polling interval in seconds. Defaults to 1.0s.
             exit_on_pass (bool): Kept for backward compatibility; Settings is clicked upon pass.
@@ -842,6 +842,8 @@ class GHACameraLivePage(BasePage):
                 The message contains a failure category, summary, final state, per-drop details
                 and a state timeline (see _LiveTimeline.build_failure_message).
         """
+        if duration_seconds is None:
+            duration_seconds = float(getattr(constants, "LIVE_STREAM_DURATION_SECONDS", 60.0))
         self._logger.info(
             f"Starting Camera Live stream verification (Target: {int(duration_seconds)}s, Max Retries: {max_retries})..."
         )

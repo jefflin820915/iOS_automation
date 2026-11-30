@@ -84,6 +84,16 @@ IOS_CAPABILITIES = {
 #
 # }
 
+# ==================== Cambrionix Device Ports ====================
+CAMBRIONIX_DEVICE_PORTS = {
+    "HD Wired Indoor Camera DVT": [1],
+    "Onn Wired Indoor Camera": [2],
+    "2K Battery Indoor&Outdoor Camera": [3],
+    "2K Battery Doorbell Camera": [4],
+    "2K Battery Outdoor Camera": [5],
+    "HOMA 1080P Wired Indoor Camera": [6],
+}
+
 # ==================== Partner Device (iOS query_app_state) ====================
 REF2_BATTERY_CAMERA = "Ref2 Battery Camera"
 ONN_WIRED_INDOOR_CAMERA = "Onn Wired Indoor Camera"

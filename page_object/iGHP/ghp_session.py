@@ -29,6 +29,7 @@ from page_object.iGHP.ghp_commission_flow import GHPCommissioningPageObject
 from page_object.iGHP.ghp_device_page import GHPDevicePage, get_ghp_bundle_id
 from page_object.iGHP.ghp_device_setting_page import GHPDeviceSettingPage
 from utils import logging_utils
+from utils.cambrionix_utils import CambrionixUtils
 from utils.camera_reset_utils import DeviceResetUtils
 
 IOS_PREDICATE_BY = getattr(AppiumBy, "IOS_PREDICATE", "-ios predicate string")
@@ -998,11 +999,32 @@ class GHPSession:
         return stop_event
 
     def reset_target_device(self, reason: str = "post-test cleanup") -> bool:
-        """Mandatory post-test hardware reset: Smart Plug detail-page power-cycle + ADB factory reset."""
+        """Mandatory post-test hardware reset: Cambrionix power_off (default) or legacy Smart Plug + ADB reset."""
         sess = GHPSession._resolve_session(self)
         sess._device_reset_done_in_run = True
         device = str(
             getattr(self, "device_name", None) or getattr(sess, "device_name", "") or "ALL")
+        if CambrionixUtils.is_cambrionix_reset_enabled():
+            sess._logger.info(
+                f"[Device Reset] '{device}' -> Cambrionix power_off ({reason})"
+            )
+            try:
+                if sess.stop_ghp():
+                    sess._ghp_stopped_in_cleanup = True
+            except Exception:
+                pass
+            power_ok = CambrionixUtils.power_off_device(
+                device,
+                reason=reason or "post-test cleanup",
+                notify_log_hooks=True,
+            )
+            CambrionixUtils.mark_iteration_powered_off(getattr(sess, "iteration", None))
+            sess._logger.info(
+                f"[Device Reset] Result for '{device}' ({reason}): "
+                f"cambrionix_power_off={'SUCCESS' if power_ok else 'FAILED'}."
+            )
+            return power_ok
+
         sess._logger.info(
             f"[Device Reset] '{device}' -> Smart plug detail-page power-cycle + ADB factory reset ({reason})"
         )
@@ -1105,9 +1127,27 @@ class GHPSession:
                     if remove_error is None:
                         try:
                             sess.refresh_ghp_devices()
+                            verify_name = str(
+                                getattr(sess, "resolved_device_name", None) or target_name
+                            ).strip()
+                            if verify_name and hasattr(GHPDevicePage,
+                                                       "verify_device_removed_from_home"):
+                                GHPDevicePage.verify_device_removed_from_home(
+                                    self, device_name=verify_name
+                                )
+                        except AssertionError as verify_exc:
+                            remove_error = verify_exc
+                            if main_error is None:
+                                BasePage.capture_failure_screenshot(
+                                    sess.driver,
+                                    reason=f"GHP Removal confirmation failure: {verify_exc}",
+                                    force=True,
+                                    lock=True,
+                                )
+                            sess._logger.error(f"[Post-Test Cleanup] {verify_exc}")
                         except Exception as refresh_exc:
                             sess._logger.warning(
-                                f"[Post-Test Cleanup] Refresh iGHP devices failed: {refresh_exc}"
+                                f"[Post-Test Cleanup] Refresh / verify iGHP devices failed: {refresh_exc}"
                             )
             finally:
                 GHPSession.reset_target_device(self, reason="post-test cleanup")
