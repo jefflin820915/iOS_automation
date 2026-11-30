@@ -59,10 +59,13 @@ _REMOTE_PATH_EXPORT = (
 )
 
 # Cambrionix `state` CSV lines look like:
-#   "1, 0000, O, 0000, 0, x, 0.00"
+#   "1, 0000, D O, 0000, 0, x, 0.00"
 #   "2, 0485, S C A, 0012, 1, x, 5.02"
-_CAMBRIONIX_CSV_LINE_RE = re.compile(
-    r"^\s*(?:port\s*)?(\d{1,2})\s*,\s*(\d+)\s*,\s*([^,\r\n]+)(?:,(.*))?$",
+# Note: `gdm issue <hub> - shell "state"` joins all lines with spaces on ONE single line!
+_CAMBRIONIX_CSV_ENTRY_RE = re.compile(
+    r"(?:^|[\r\n]\s*|(?<=[^\s,])\s+)"
+    r"(?:port\s+)?(\d{1,2})\s*,\s*(\w+)\s*,\s*([A-Za-z](?:\s+[A-Za-z])*)"
+    r"(?=\s*(?:,|$|\r|\n|\s+\d{1,2}\s*,))",
     re.IGNORECASE,
 )
 _FRIENDLY_PORT_LINE_RE = re.compile(
@@ -653,35 +656,43 @@ class CambrionixUtils:
 
     @staticmethod
     def parse_state_output(output: str) -> Dict[int, Dict[str, Any]]:
-        """Parse `gdm issue cambrionix-y3ee - shell "state"` output into per-port status dicts."""
+        """Parse `gdm issue cambrionix-y3ee - shell "state"` output into per-port status dicts.
+
+        Handles both multi-line CSV output and single-line space-joined output emitted by
+        `gazoo_device` (`Cambrionix.shell()` joins lines using `" ".join(...)`).
+        """
         states: Dict[int, Dict[str, Any]] = {}
-        for raw_line in (output or "").splitlines():
+        raw_text = output or ""
+
+        for m in _CAMBRIONIX_CSV_ENTRY_RE.finditer(raw_text):
+            port = int(m.group(1))
+            raw_cur = m.group(2).strip()
+            current_ma = int(raw_cur) if raw_cur.isdigit() else 0
+            flags_str = " ".join(m.group(3).strip().split())
+            tokens = {tok.upper() for tok in flags_str.split() if tok}
+            if "O" in tokens:
+                is_on = False
+            elif tokens & {"S", "C", "A"} or current_ma > 0:
+                is_on = True
+            else:
+                is_on = False
+            states[port] = {
+                "port": port,
+                "is_on": is_on,
+                "current_ma": current_ma,
+                "flags": flags_str,
+                "raw": m.group(0).strip(),
+            }
+
+        for raw_line in raw_text.splitlines():
             line = raw_line.strip()
             if not line:
-                continue
-            m = _CAMBRIONIX_CSV_LINE_RE.match(line)
-            if m:
-                port = int(m.group(1))
-                current_ma = int(m.group(2))
-                flags_str = " ".join(m.group(3).strip().split())
-                tokens = {tok.upper() for tok in flags_str.split() if tok}
-                if "O" in tokens:
-                    is_on = False
-                elif tokens & {"S", "C", "A"} or current_ma > 0:
-                    is_on = True
-                else:
-                    is_on = False
-                states[port] = {
-                    "port": port,
-                    "is_on": is_on,
-                    "current_ma": current_ma,
-                    "flags": flags_str,
-                    "raw": line,
-                }
                 continue
             m2 = _FRIENDLY_PORT_LINE_RE.match(line)
             if m2:
                 port = int(m2.group(1))
+                if port in states:
+                    continue
                 mode = m2.group(2).strip().lower()
                 rest = m2.group(3) or ""
                 ma_match = _MA_VALUE_RE.search(rest)
