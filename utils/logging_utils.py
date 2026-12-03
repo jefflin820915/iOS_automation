@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 import threading
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import zipfile
 
 from common import constants
@@ -15,11 +15,38 @@ from common import constants
 MAIN_LOG_TAGS = ("env_info", "syslog", "console", "container")
 
 _lock = threading.RLock()
-_current_main_log_dir: Optional[str] = getattr(constants, "MAIN_LOG_DIR", None)
-_current_additional_log_dir: Optional[str] = getattr(constants, "ADDITIONAL_LOG_DIR", None)
+# Keep file paths unset until `set_current_test_dirs()` runs so importing modules before
+# `MultiProjectTestRunner` resolves the final session directory never leaves duplicate folders behind.
+_current_main_log_dir: Optional[str] = None
+_current_additional_log_dir: Optional[str] = None
 _registered_loggers: Dict[str, Tuple[logging.Logger, str, logging.Formatter]] = {}
 _shared_additional_handler: Optional[logging.FileHandler] = None
 _shared_additional_path: Optional[str] = None
+_startup_buffer: List[str] = []
+_STARTUP_BUFFER_MAX = 1000
+
+
+class _StartupBufferHandler(logging.Handler):
+    """Captures pre-test terminal log lines in memory until the first testcase folder is active."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        with _lock:
+            if _shared_additional_handler is not None:
+                return
+            if len(_startup_buffer) >= _STARTUP_BUFFER_MAX:
+                _startup_buffer.pop(0)
+            _startup_buffer.append(self.format(record))
+
+
+_startup_handler: Optional[_StartupBufferHandler] = None
+
+
+def _get_startup_handler(formatter: logging.Formatter) -> _StartupBufferHandler:
+    global _startup_handler
+    if _startup_handler is None:
+        _startup_handler = _StartupBufferHandler(level=logging.DEBUG)
+        _startup_handler.setFormatter(formatter)
+    return _startup_handler
 
 
 def _resolve_timestamp(ts: Optional[str] = None) -> str:
@@ -37,12 +64,12 @@ def _resolve_timestamp(ts: Optional[str] = None) -> str:
 def _close_shared_additional_handler() -> None:
     global _shared_additional_handler, _shared_additional_path
     old_handler = _shared_additional_handler
-    for logger, _tag, _fmt in _registered_loggers.values():
+    for logger, tag, _fmt in _registered_loggers.values():
         if old_handler is not None and old_handler in logger.handlers:
             logger.removeHandler(old_handler)
         for h in list(logger.handlers):
             if isinstance(h,
-                          logging.FileHandler) and h is not old_handler and _tag not in MAIN_LOG_TAGS:
+                          logging.FileHandler) and h is not old_handler and tag not in MAIN_LOG_TAGS:
                 try:
                     h.close()
                 except Exception:
@@ -69,6 +96,14 @@ def _get_or_create_shared_additional_handler(
     handler = logging.FileHandler(target_path, encoding="utf-8")
     handler.setLevel(logging.DEBUG)
     handler.setFormatter(formatter)
+    if _startup_buffer:
+        try:
+            with open(target_path, "a", encoding="utf-8") as f:
+                for line in _startup_buffer:
+                    f.write(line + "\n")
+            _startup_buffer.clear()
+        except OSError:
+            pass
     _shared_additional_handler = handler
     _shared_additional_path = target_path
     return handler
@@ -100,7 +135,9 @@ def set_current_test_dirs(main_dir: str, additional_dir: str, ts: Optional[str] 
 
         for _logger_name, (logger, tag, formatter) in _registered_loggers.items():
             for h in list(logger.handlers):
-                if isinstance(h, logging.FileHandler):
+                if isinstance(h, _StartupBufferHandler):
+                    logger.removeHandler(h)
+                elif isinstance(h, logging.FileHandler):
                     if h is not shared_handler:
                         try:
                             h.close()
@@ -140,10 +177,10 @@ def get_logger(name: str, tag: str = "general") -> logging.Logger:
             logger.addHandler(console_handler)
 
         if tag in MAIN_LOG_TAGS:
-            target_dir = _current_main_log_dir or getattr(constants, "MAIN_LOG_DIR", None)
-            if target_dir:
-                os.makedirs(target_dir, exist_ok=True)
-                log_file = os.path.join(target_dir, f"LOG_{_resolve_timestamp()}_{tag}.log")
+            if _current_main_log_dir:
+                os.makedirs(_current_main_log_dir, exist_ok=True)
+                log_file = os.path.join(_current_main_log_dir,
+                                        f"LOG_{_resolve_timestamp()}_{tag}.log")
                 if not any(isinstance(h, logging.FileHandler) and getattr(h, "baseFilename",
                                                                           None) == os.path.abspath(
                         log_file) for h in logger.handlers):
@@ -152,12 +189,15 @@ def get_logger(name: str, tag: str = "general") -> logging.Logger:
                     file_handler.setFormatter(formatter)
                     logger.addHandler(file_handler)
         else:
-            target_dir = _current_additional_log_dir or getattr(constants, "ADDITIONAL_LOG_DIR",
-                                                                None)
-            if target_dir:
-                shared_handler = _get_or_create_shared_additional_handler(target_dir, formatter)
+            if _current_additional_log_dir:
+                shared_handler = _get_or_create_shared_additional_handler(
+                    _current_additional_log_dir, formatter)
                 if shared_handler not in logger.handlers:
                     logger.addHandler(shared_handler)
+            else:
+                buf_h = _get_startup_handler(formatter)
+                if buf_h not in logger.handlers:
+                    logger.addHandler(buf_h)
 
         _registered_loggers[logger_name] = (logger, tag, formatter)
         return logger
