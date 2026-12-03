@@ -245,6 +245,8 @@ class GHPCommissioningPageObject(BasePage):
         self._cm_last_apple_card_status: str = ""
         self._cm_springboard_failure_title: str = ""
         self._cm_prefer_3p_fabric: bool = True
+        self._cm_wda_reconnects: int = 0
+        self._cm_zero_idle_active: bool = False
 
     @classmethod
     def _resolve_page(cls, ctx: Any) -> "GHPCommissioningPageObject":
@@ -278,6 +280,81 @@ class GHPCommissioningPageObject(BasePage):
             except Exception:
                 pass
 
+    _WDA_ERROR_SIGNATURES: Tuple[str, ...] = (
+        "ECONNREFUSED",
+        "ECONNRESET",
+        "Could not proxy command to the remote server",
+        "socket hang up",
+        "A session is either terminated or not started",
+        "invalid session id",
+        "NoSuchDriverError",
+        "Connection aborted",
+    )
+
+    def _cm_reapply_zero_idle_timeout(self) -> None:
+        if self._cm_zero_idle_active and callable(getattr(self.driver, "update_settings", None)):
+            try:
+                self.driver.update_settings({"waitForIdleTimeout": 0})
+            except Exception:
+                pass
+
+    @contextlib.contextmanager
+    def _cm_zero_idle_wait(self) -> Iterator[None]:
+        """Temporarily disable WDA quiescence wait on live-scanning Apple Matter sheets."""
+        upd = getattr(self.driver, "update_settings", None)
+        get_s = getattr(self.driver, "get_settings", None)
+        prev_idle: Any = 10
+        applied = False
+        if callable(upd):
+            if callable(get_s):
+                try:
+                    cur = get_s()
+                    if isinstance(cur, dict) and "waitForIdleTimeout" in cur:
+                        prev_idle = cur["waitForIdleTimeout"]
+                except Exception:
+                    pass
+            try:
+                upd({"waitForIdleTimeout": 0})
+                applied = True
+                self._cm_zero_idle_active = True
+            except Exception:
+                applied = False
+        try:
+            yield
+        finally:
+            self._cm_zero_idle_active = False
+            if applied:
+                upd_after = getattr(self.driver, "update_settings", None)
+                if callable(upd_after):
+                    try:
+                        upd_after({"waitForIdleTimeout": prev_idle})
+                    except Exception:
+                        pass
+
+    def _cm_maybe_reconnect_wda(self, err: Exception) -> bool:
+        """Rebuild WDA session in-place if a commissioning probe/tap hits a dead WDA socket."""
+        msg = str(err or "")
+        if not any(sig in msg for sig in self._WDA_ERROR_SIGNATURES):
+            return False
+        if self._cm_wda_reconnects >= 2:
+            return False
+        sess = getattr(self, "session", None)
+        if sess is None or not hasattr(sess, "_reconnect_wda_driver"):
+            return False
+        self._cm_wda_reconnects += 1
+        self._logger.warning(
+            f"[WDA Reconnect] Dead WDA detected during Apple pairing ({msg[:120]}); "
+            f"rebuilding session ({self._cm_wda_reconnects}/2)..."
+        )
+        try:
+            ok = bool(sess._reconnect_wda_driver())
+        except Exception as rec_err:
+            self._logger.warning(f"[WDA Reconnect] Commissioning reconnect error: {rec_err}")
+            return False
+        if ok:
+            self._cm_reapply_zero_idle_timeout()
+        return ok
+
     def _cm_find_all(
             self, by: str, value: str, root: Optional[WebElement] = None
     ) -> List[WebElement]:
@@ -285,7 +362,13 @@ class GHPCommissioningPageObject(BasePage):
         with self._cm_fast_probe():
             try:
                 return list(target.find_elements(by, value))
-            except WebDriverException:
+            except WebDriverException as err:
+                if self._cm_maybe_reconnect_wda(err):
+                    retry_target = self.driver if root is None else root
+                    try:
+                        return list(retry_target.find_elements(by, value))
+                    except WebDriverException:
+                        return []
                 return []
 
     def _cm_find_displayed(
@@ -792,186 +875,212 @@ class GHPCommissioningPageObject(BasePage):
         self._logger.info(
             f"[PairingCode] Navigating Apple sheet to enter pairing code (digits={len(digits)})..."
         )
+        self._cm_wda_reconnects = 0
+        prev_reconnects = 0
         deadline = time.time() + timeout
         more_options_clicks = 0
         not_shown_clicks = 0
         enter_code_clicks = 0
         fabric_menu_recoveries = 0
         last_fabric_menu_recovery_at = 0.0
+        last_overlay_err_scan_at = 0.0
 
-        while time.time() < deadline:
-            # Fast single-query check for terminal Apple error cards (e.g. 'Unable to Add Accessory')
-            apple_err = self._cm_detect_apple_failure_title(include_overlay_scan=False)
-            if apple_err:
-                return f"Apple sheet reported failure while entering setup code: '{apple_err}'"
+        with self._cm_zero_idle_wait():
+            while time.time() < deadline:
+                if self._cm_wda_reconnects > prev_reconnects:
+                    prev_reconnects = self._cm_wda_reconnects
+                    deadline = max(deadline, time.time() + 30.0)
 
-            # Quick permission prompt check ('Allow') without scanning every alert button variant
-            allow_btn = self._cm_find_displayed(
-                IOS_PREDICATE_BY,
-                'type == "XCUIElementTypeButton" AND (name IN {"Allow", "允許"} OR label IN {"Allow", "允許"})',
-            )
-            if allow_btn is not None:
-                self._cm_click_or_tap(allow_btn, desc="System alert 'Allow'")
-                time.sleep(0.8)
-                continue
+                # Fast single-query check for terminal Apple error cards (e.g. 'Unable to Add Accessory')
+                apple_err = self._cm_detect_apple_failure_title(include_overlay_scan=False)
+                if apple_err:
+                    return f"Apple sheet reported failure while entering setup code: '{apple_err}'"
 
-            # Screen 4: 'Setup Code' screen with XCUIElementTypeTextField + 'Continue'
-            setup_hdr = self._cm_find_displayed(
-                IOS_PREDICATE_BY, self.SETUP_CODE_HEADER_PREDICATE, allow_hidden=True
-            )
-            if setup_hdr is not None:
-                fields = self._cm_find_all(AppiumBy.CLASS_NAME, "XCUIElementTypeTextField")
-                text_field = fields[0] if fields else None
-                if text_field is not None:
-                    self._logger.info(
-                        "[PairingCode] Reached 'Setup Code' card. Entering pairing code...")
-                    if not self._cm_type_setup_code_digits(text_field, digits):
-                        return "Failed to enter digits into Apple 'Setup Code' TextField."
-                    time.sleep(0.5)
-                    cont_btn = self._cm_find_displayed(
-                        IOS_PREDICATE_BY, self.CONTINUE_BTN_PREDICATE, allow_hidden=True
+                # Prioritize 'Select an Accessory to Add' -> "My Accessory Isn't Shown Here" immediately after
+                # tapping 'More options…' so WDA does not waste queries on live-scanning BLE accessories.
+                if more_options_clicks >= 1 and not_shown_clicks == 0:
+                    fast_not_shown = self._cm_find_displayed(
+                        IOS_PREDICATE_BY, self.NOT_SHOWN_BTN_PREDICATE, allow_hidden=True
                     )
-                    if cont_btn is None:
-                        return "Entered setup code, but 'Continue' button was not found on 'Setup Code' card."
-                    self._logger.info("[PairingCode] Clicking 'Continue' on 'Setup Code' card...")
-                    self._cm_click_or_tap(cont_btn, desc="Setup Code Continue")
-
-                    # Confirm transition away from Setup Code, accept 'Additional Setup Required' -> 'OK'
-                    # (triggered by 21-digit custom-flow pairing codes), or catch immediate invalid code error.
-                    submit_deadline = time.time() + 12.0
-                    spinner_started_at: Optional[float] = None
-                    while time.time() < submit_deadline:
-                        err_after = self._cm_detect_apple_failure_title()
-                        if err_after:
-                            return f"Apple Setup Code rejected or failed: '{err_after}'"
-
-                        if self._cm_handle_apple_system_alert():
-                            self._logger.info(
-                                "[PairingCode] Accepted system alert (e.g. 'Additional Setup Required' -> 'OK') "
-                                "after submitting Setup Code."
-                            )
-                            time.sleep(1.0)
-                            self._cm_handle_apple_system_alert()
-                            return None
-
-                        err_after = self._cm_detect_apple_failure_title()
-                        if err_after:
-                            return f"Apple Setup Code rejected or failed: '{err_after}'"
-
-                        if (
-                                self._cm_find_displayed(
-                                    IOS_PREDICATE_BY, self.SETUP_CODE_HEADER_PREDICATE
-                                )
-                                is None
-                        ):
-                            self._logger.info(
-                                "[PairingCode] Pairing code submitted; left 'Setup Code' card."
-                            )
-                            return None
-
-                        # When Apple accepts 'Continue', the bottom 'Continue' button turns into a spinner
-                        # while the 'Setup Code' card stays visible during BLE discovery (or right before
-                        # 'Additional Setup Required' animates in). Give 2.5s for any modal alert to appear.
-                        cont_still = self._cm_find_displayed(
-                            IOS_PREDICATE_BY, self.CONTINUE_BTN_PREDICATE
+                    if fast_not_shown is not None:
+                        not_shown_clicks += 1
+                        self._logger.info(
+                            f"[PairingCode] Tapping \"My Accessory Isn't Shown Here\" (attempt {not_shown_clicks})..."
                         )
-                        if cont_still is None:
-                            if spinner_started_at is None:
-                                spinner_started_at = time.time()
-                            elif (time.time() - spinner_started_at) >= 2.5:
+                        self._cm_tap_center(fast_not_shown, desc="My Accessory Isn't Shown Here")
+                        time.sleep(1.5)
+                        continue
+
+                # Quick permission prompt check ('Allow') without scanning every alert button variant
+                allow_btn = self._cm_find_displayed(
+                    IOS_PREDICATE_BY,
+                    'type == "XCUIElementTypeButton" AND (name IN {"Allow", "允許"} OR label IN {"Allow", "允許"})',
+                )
+                if allow_btn is not None:
+                    self._cm_click_or_tap(allow_btn, desc="System alert 'Allow'")
+                    time.sleep(0.8)
+                    continue
+
+                # Screen 4: 'Setup Code' screen with XCUIElementTypeTextField + 'Continue'
+                setup_hdr = self._cm_find_displayed(
+                    IOS_PREDICATE_BY, self.SETUP_CODE_HEADER_PREDICATE, allow_hidden=True
+                )
+                if setup_hdr is not None:
+                    fields = self._cm_find_all(AppiumBy.CLASS_NAME, "XCUIElementTypeTextField")
+                    text_field = fields[0] if fields else None
+                    if text_field is not None:
+                        self._logger.info(
+                            "[PairingCode] Reached 'Setup Code' card. Entering pairing code...")
+                        if not self._cm_type_setup_code_digits(text_field, digits):
+                            return "Failed to enter digits into Apple 'Setup Code' TextField."
+                        time.sleep(0.5)
+                        cont_btn = self._cm_find_displayed(
+                            IOS_PREDICATE_BY, self.CONTINUE_BTN_PREDICATE, allow_hidden=True
+                        )
+                        if cont_btn is None:
+                            return "Entered setup code, but 'Continue' button was not found on 'Setup Code' card."
+                        self._logger.info(
+                            "[PairingCode] Clicking 'Continue' on 'Setup Code' card...")
+                        self._cm_click_or_tap(cont_btn, desc="Setup Code Continue")
+
+                        # Confirm transition away from Setup Code, accept 'Additional Setup Required' -> 'OK'
+                        # (triggered by 21-digit custom-flow pairing codes), or catch immediate invalid code error.
+                        submit_deadline = time.time() + 12.0
+                        spinner_started_at: Optional[float] = None
+                        while time.time() < submit_deadline:
+                            err_after = self._cm_detect_apple_failure_title()
+                            if err_after:
+                                return f"Apple Setup Code rejected or failed: '{err_after}'"
+
+                            if self._cm_handle_apple_system_alert():
                                 self._logger.info(
-                                    "[PairingCode] 'Setup Code' submitted (spinner active); "
-                                    "handing off to Apple sheet handler."
+                                    "[PairingCode] Accepted system alert (e.g. 'Additional Setup Required' -> 'OK') "
+                                    "after submitting Setup Code."
+                                )
+                                time.sleep(1.0)
+                                self._cm_handle_apple_system_alert()
+                                return None
+
+                            err_after = self._cm_detect_apple_failure_title()
+                            if err_after:
+                                return f"Apple Setup Code rejected or failed: '{err_after}'"
+
+                            if (
+                                    self._cm_find_displayed(
+                                        IOS_PREDICATE_BY, self.SETUP_CODE_HEADER_PREDICATE
+                                    )
+                                    is None
+                            ):
+                                self._logger.info(
+                                    "[PairingCode] Pairing code submitted; left 'Setup Code' card."
                                 )
                                 return None
 
-                        time.sleep(0.4)
+                            # When Apple accepts 'Continue', the bottom 'Continue' button turns into a spinner
+                            # while the 'Setup Code' card stays visible during BLE discovery (or right before
+                            # 'Additional Setup Required' animates in). Give 2.5s for any modal alert to appear.
+                            cont_still = self._cm_find_displayed(
+                                IOS_PREDICATE_BY, self.CONTINUE_BTN_PREDICATE
+                            )
+                            if cont_still is None:
+                                if spinner_started_at is None:
+                                    spinner_started_at = time.time()
+                                elif (time.time() - spinner_started_at) >= 2.5:
+                                    self._logger.info(
+                                        "[PairingCode] 'Setup Code' submitted (spinner active); "
+                                        "handing off to Apple sheet handler."
+                                    )
+                                    return None
 
-                    # Only retry tapping 'Continue' if 'Continue' is still visible and no alert is open
-                    cont_retry = self._cm_find_displayed(
-                        IOS_PREDICATE_BY, self.CONTINUE_BTN_PREDICATE
+                            time.sleep(0.4)
+
+                        # Only retry tapping 'Continue' if 'Continue' is still visible and no alert is open
+                        cont_retry = self._cm_find_displayed(
+                            IOS_PREDICATE_BY, self.CONTINUE_BTN_PREDICATE
+                        )
+                        if cont_retry is not None:
+                            self._cm_tap_center(cont_retry, desc="Setup Code Continue retry")
+                            time.sleep(1.2)
+                            self._cm_handle_apple_system_alert()
+                        return None
+
+                # Screen 3: 'Accessory Setup Help' -> 'Enter code…' (accessible=false XCUIElementTypeLink)
+                enter_link = self._cm_find_displayed(
+                    IOS_PREDICATE_BY, self.ENTER_CODE_LINK_PREDICATE, allow_hidden=True
+                )
+                help_tv = None
+                if enter_link is None or enter_code_clicks >= 1:
+                    help_tv = self._cm_find_displayed(
+                        IOS_PREDICATE_BY, self.ENTER_CODE_TEXTVIEW_PREDICATE, allow_hidden=True
                     )
-                    if cont_retry is not None:
-                        self._cm_tap_center(cont_retry, desc="Setup Code Continue retry")
-                        time.sleep(1.2)
-                        self._cm_handle_apple_system_alert()
-                    return None
+                if enter_link is not None or help_tv is not None:
+                    enter_code_clicks += 1
+                    self._cm_tap_enter_code_link(
+                        enter_link=enter_link,
+                        help_tv=help_tv,
+                        attempt=enter_code_clicks,
+                    )
+                    time.sleep(1.2)
+                    continue
 
-            # Screen 3: 'Accessory Setup Help' -> 'Enter code…' (accessible=false XCUIElementTypeLink)
-            enter_link = self._cm_find_displayed(
-                IOS_PREDICATE_BY, self.ENTER_CODE_LINK_PREDICATE, allow_hidden=True
-            )
-            help_tv = None
-            if enter_link is None or enter_code_clicks >= 1:
-                help_tv = self._cm_find_displayed(
-                    IOS_PREDICATE_BY, self.ENTER_CODE_TEXTVIEW_PREDICATE, allow_hidden=True
+                # Screen 2: 'Select an Accessory to Add' -> "My Accessory Isn't Shown Here"
+                not_shown_btn = self._cm_find_displayed(
+                    IOS_PREDICATE_BY, self.NOT_SHOWN_BTN_PREDICATE, allow_hidden=True
                 )
-            if enter_link is not None or help_tv is not None:
-                enter_code_clicks += 1
-                self._cm_tap_enter_code_link(
-                    enter_link=enter_link,
-                    help_tv=help_tv,
-                    attempt=enter_code_clicks,
+                if not_shown_btn is not None:
+                    not_shown_clicks += 1
+                    self._logger.info(
+                        f"[PairingCode] Tapping \"My Accessory Isn't Shown Here\" (attempt {not_shown_clicks})..."
+                    )
+                    if not_shown_clicks % 2 == 1:
+                        self._cm_tap_center(not_shown_btn, desc="My Accessory Isn't Shown Here")
+                    else:
+                        self._cm_click_or_tap(not_shown_btn, desc="My Accessory Isn't Shown Here")
+                    time.sleep(1.5)
+                    continue
+
+                # Screen 1: 'Add Accessory' -> 'Scan code or hold iPhone near the accessory. More options…'
+                more_link = self._cm_find_displayed(
+                    IOS_PREDICATE_BY, self.MORE_OPTIONS_LINK_PREDICATE, allow_hidden=True
                 )
-                time.sleep(1.2)
-                continue
+                if more_link is not None:
+                    more_options_clicks += 1
+                    self._logger.info(
+                        "[PairingCode] Detected 'Scan code or hold iPhone near the accessory. More options…' "
+                        f"(attempt {more_options_clicks}). Clicking..."
+                    )
+                    self._cm_tap_more_options_link(more_link, attempt=more_options_clicks)
+                    time.sleep(1.2)
+                    continue
 
-            # Screen 2: 'Select an Accessory to Add' -> "My Accessory Isn't Shown Here"
-            not_shown_btn = self._cm_find_displayed(
-                IOS_PREDICATE_BY, self.NOT_SHOWN_BTN_PREDICATE, allow_hidden=True
-            )
-            if not_shown_btn is not None:
-                not_shown_clicks += 1
-                self._logger.info(
-                    f"[PairingCode] Tapping \"My Accessory Isn't Shown Here\" (attempt {not_shown_clicks})..."
-                )
-                if not_shown_clicks % 2 == 1:
-                    self._cm_tap_center(not_shown_btn, desc="My Accessory Isn't Shown Here")
-                else:
-                    self._cm_click_or_tap(not_shown_btn, desc="My Accessory Isn't Shown Here")
-                time.sleep(1.5)
-                continue
+                if self._cm_handle_apple_system_alert():
+                    time.sleep(0.8)
+                    continue
 
-            # Screen 1: 'Add Accessory' -> 'Scan code or hold iPhone near the accessory. More options…'
-            more_link = self._cm_find_displayed(
-                IOS_PREDICATE_BY, self.MORE_OPTIONS_LINK_PREDICATE, allow_hidden=True
-            )
-            if more_link is not None:
-                more_options_clicks += 1
-                self._logger.info(
-                    "[PairingCode] Detected 'Scan code or hold iPhone near the accessory. More options…' "
-                    f"(attempt {more_options_clicks}). Clicking..."
-                )
-                self._cm_tap_more_options_link(more_link, attempt=more_options_clicks)
-                time.sleep(1.2)
-                continue
+                # Guard against GHP '+' dropdown menu remaining stuck open instead of opening Apple Matter sheet
+                if (
+                        more_options_clicks == 0
+                        and not_shown_clicks == 0
+                        and enter_code_clicks == 0
+                        and fabric_menu_recoveries < 2
+                        and (time.time() - last_fabric_menu_recovery_at) >= 2.0
+                        and self._cm_is_fabric_menu_open()
+                ):
+                    fabric_menu_recoveries += 1
+                    last_fabric_menu_recovery_at = time.time()
+                    self._logger.warning(
+                        "[PairingCode] GHP '+' fabric menu is still open on screen; retrying selection..."
+                    )
+                    self._cm_open_fabric_menu_and_select(prefer_3p=self._cm_prefer_3p_fabric)
+                    continue
 
-            if self._cm_handle_apple_system_alert():
-                time.sleep(0.8)
-                continue
+                if (time.time() - last_overlay_err_scan_at) >= 2.5:
+                    last_overlay_err_scan_at = time.time()
+                    apple_err = self._cm_detect_apple_failure_title(include_overlay_scan=True)
+                    if apple_err:
+                        return f"Apple sheet reported failure while entering setup code: '{apple_err}'"
 
-            # Guard against GHP '+' dropdown menu remaining stuck open instead of opening Apple Matter sheet
-            if (
-                    more_options_clicks == 0
-                    and not_shown_clicks == 0
-                    and enter_code_clicks == 0
-                    and fabric_menu_recoveries < 2
-                    and (time.time() - last_fabric_menu_recovery_at) >= 2.0
-                    and self._cm_is_fabric_menu_open()
-            ):
-                fabric_menu_recoveries += 1
-                last_fabric_menu_recovery_at = time.time()
-                self._logger.warning(
-                    "[PairingCode] GHP '+' fabric menu is still open on screen; retrying selection..."
-                )
-                self._cm_open_fabric_menu_and_select(prefer_3p=self._cm_prefer_3p_fabric)
-                continue
-
-            apple_err = self._cm_detect_apple_failure_title(include_overlay_scan=True)
-            if apple_err:
-                return f"Apple sheet reported failure while entering setup code: '{apple_err}'"
-
-            time.sleep(0.6)
+                time.sleep(0.5)
 
         return (
             f"Timed out after {int(timeout)}s trying to reach 'Setup Code' and submit pairing code "
@@ -2456,7 +2565,7 @@ class GHPCommissioningPageObject(BasePage):
         return f"{reason}{removed_note}"
 
     def complete_commissioning_and_pairing_flow(
-            self, device_name: str, room_name: str = "Attic", timeout: float = 900.0
+            self, device_name: str, room_name: str = "Attic", timeout: float = 600.0
     ) -> bool:
         """Complete Apple Matter sheets and GHP CameraOOBEView (OTA + Settings + Done)."""
         page = GHPCommissioningPageObject._resolve_page(self)
