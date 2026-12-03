@@ -485,7 +485,7 @@ class MultiProjectTestRunner:
                 candidate = f"{candidate}_{os.getpid()}"
             self._app_session_dirs[app_item] = os.path.abspath(candidate)
 
-        if len(self.app_names) > 1 and current_dir not in self._app_session_dirs.values():
+        if not claimed_by_other and current_dir not in self._app_session_dirs.values():
             if os.path.isdir(current_dir):
                 try:
                     for sub in ("Main log", "Additional log"):
@@ -1402,6 +1402,8 @@ class MultiProjectTestRunner:
                 iteration += 1
                 if self.count is not None and iteration > self.count:
                     break
+                if iteration > 1 and hasattr(logging_utils, "begin_pending_iteration_buffer"):
+                    logging_utils.begin_pending_iteration_buffer()
                 self._ensure_sufficient_disk_space()
                 current_app = self.get_iteration_app(iteration)
                 current_device, current_pairing_code = self.get_iteration_targets(iteration)
@@ -1934,6 +1936,8 @@ class MultiProjectTestRunner:
             logger.info(
                 "\n[INTERRUPT] Received KeyboardInterrupt (Ctrl+C). Terminating test execution gracefully...")
         finally:
+            if hasattr(logging_utils, "flush_pending_buffer_to_last_dir"):
+                logging_utils.flush_pending_buffer_to_last_dir()
             total_duration = time.time() - session_start_time
             self.teardown()
             completed_iterations = iteration if self.count is None else min(iteration, self.count)

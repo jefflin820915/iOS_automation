@@ -19,6 +19,8 @@ _lock = threading.RLock()
 # `MultiProjectTestRunner` resolves the final session directory never leaves duplicate folders behind.
 _current_main_log_dir: Optional[str] = None
 _current_additional_log_dir: Optional[str] = None
+_last_main_log_dir: Optional[str] = None
+_last_additional_log_dir: Optional[str] = None
 _registered_loggers: Dict[str, Tuple[logging.Logger, str, logging.Formatter]] = {}
 _shared_additional_handler: Optional[logging.FileHandler] = None
 _shared_additional_path: Optional[str] = None
@@ -93,9 +95,6 @@ def _get_or_create_shared_additional_handler(
     if _shared_additional_handler is not None and _shared_additional_path == target_path:
         return _shared_additional_handler
     _close_shared_additional_handler()
-    handler = logging.FileHandler(target_path, encoding="utf-8")
-    handler.setLevel(logging.DEBUG)
-    handler.setFormatter(formatter)
     if _startup_buffer:
         try:
             with open(target_path, "a", encoding="utf-8") as f:
@@ -104,6 +103,9 @@ def _get_or_create_shared_additional_handler(
             _startup_buffer.clear()
         except OSError:
             pass
+    handler = logging.FileHandler(target_path, encoding="utf-8")
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(formatter)
     _shared_additional_handler = handler
     _shared_additional_path = target_path
     return handler
@@ -116,12 +118,45 @@ def _build_formatter() -> logging.Formatter:
     )
 
 
+def begin_pending_iteration_buffer() -> None:
+    """Close previous iteration file handlers and buffer pre-test logs until `set_current_test_dirs()`."""
+    global _current_main_log_dir, _current_additional_log_dir
+    with _lock:
+        _current_main_log_dir = None
+        _current_additional_log_dir = None
+        _close_shared_additional_handler()
+        for logger, tag, formatter in _registered_loggers.values():
+            if tag in MAIN_LOG_TAGS:
+                for h in list(logger.handlers):
+                    if isinstance(h, logging.FileHandler):
+                        try:
+                            h.close()
+                        except Exception:
+                            pass
+                        logger.removeHandler(h)
+            else:
+                buf_h = _get_startup_handler(formatter)
+                if buf_h not in logger.handlers:
+                    logger.addHandler(buf_h)
+
+
+def flush_pending_buffer_to_last_dir() -> None:
+    """Flush any buffered inter-iteration logs to the most recent iteration dirs on early abort."""
+    with _lock:
+        if _shared_additional_handler is not None:
+            return
+        if _last_main_log_dir and _last_additional_log_dir:
+            set_current_test_dirs(_last_main_log_dir, _last_additional_log_dir)
+
+
 def set_current_test_dirs(main_dir: str, additional_dir: str, ts: Optional[str] = None) -> None:
     """Route all registered loggers into `main_dir` (env/syslog/console/container) and ONE consolidated file in `additional_dir`."""
-    global _current_main_log_dir, _current_additional_log_dir
+    global _current_main_log_dir, _current_additional_log_dir, _last_main_log_dir, _last_additional_log_dir
     with _lock:
         _current_main_log_dir = main_dir
         _current_additional_log_dir = additional_dir
+        _last_main_log_dir = main_dir
+        _last_additional_log_dir = additional_dir
         constants.MAIN_LOG_DIR = main_dir
         constants.ADDITIONAL_LOG_DIR = additional_dir
         os.makedirs(main_dir, exist_ok=True)
