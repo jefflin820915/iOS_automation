@@ -12,6 +12,7 @@ from selenium.common.exceptions import StaleElementReferenceException, WebDriver
 from common import constants
 from common.base_page import BasePage
 from utils import logging_utils
+from utils.wda_utils import recover_or_raise_wda
 
 Locator = Tuple[str, str]
 IOS_PREDICATE_BY = getattr(AppiumBy, "IOS_PREDICATE", "-ios predicate string")
@@ -176,8 +177,8 @@ class GHPDevicePage(BasePage):
                 for bar in bars:
                     if bar.is_displayed():
                         return True
-            except WebDriverException:
-                pass
+            except WebDriverException as err:
+                recover_or_raise_wda(self, err, stage="tab_bar_probe")
         return False
 
     def _exit_subview_to_tabs_if_needed(self, max_steps: int = 3) -> None:
@@ -187,7 +188,8 @@ class GHPDevicePage(BasePage):
             with self._fast_probe():
                 try:
                     btns = self.driver.find_elements(IOS_PREDICATE_BY, self.SUBVIEW_BACK_PREDICATE)
-                except WebDriverException:
+                except WebDriverException as err:
+                    recover_or_raise_wda(self, err, stage="exit_subview")
                     btns = []
                 clicked = False
                 for btn in btns:
@@ -216,7 +218,8 @@ class GHPDevicePage(BasePage):
         with page._fast_probe():
             try:
                 candidates = page.driver.find_elements(IOS_PREDICATE_BY, predicate)
-            except WebDriverException:
+            except WebDriverException as err:
+                recover_or_raise_wda(page, err, stage=f"go_to_tab({raw})")
                 candidates = []
             # Prefer button inside TabBar (y > 650) when multiple 'Settings' buttons exist
             chosen: Optional[WebElement] = None
@@ -293,7 +296,8 @@ class GHPDevicePage(BasePage):
         with self._fast_probe():
             try:
                 buttons = self.driver.find_elements(IOS_PREDICATE_BY, predicate)
-            except WebDriverException:
+            except WebDriverException as err:
+                recover_or_raise_wda(self, err, stage=f"find_tile({target_name})")
                 buttons = []
             exact_match: Optional[Tuple[WebElement, str, str]] = None
             prefix_match: Optional[Tuple[WebElement, str, str]] = None
@@ -340,11 +344,12 @@ class GHPDevicePage(BasePage):
                     "toY": to_y,
                 },
             )
-        except WebDriverException:
+        except WebDriverException as err:
+            recover_or_raise_wda(self, err, stage="scroll_devices_list")
             try:
                 self.driver.execute_script("mobile: scroll", {"direction": direction})
-            except WebDriverException:
-                pass
+            except WebDriverException as err2:
+                recover_or_raise_wda(self, err2, stage="scroll_devices_list_fallback")
         time.sleep(1.0)
 
     def _ensure_tile_in_safe_tap_zone(self, tile: WebElement, target_name: str) -> WebElement:

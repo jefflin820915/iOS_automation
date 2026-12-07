@@ -54,6 +54,11 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 from utils import logging_utils
 from utils.camera_reset_utils import DeviceResetUtils
+from utils.wda_utils import (
+    WDA_ERROR_SIGNATURES as _WDA_ERROR_SIGNATURES,
+    is_wda_connection_error as _is_wda_conn_error,
+    rebuild_driver_in_place,
+)
 
 Locator = Tuple[str, str]
 IOS_PREDICATE_BY = getattr(AppiumBy, "IOS_PREDICATE", "-ios predicate string")
@@ -65,14 +70,7 @@ class GHASession:
     ADD_DEVICE_PAGE_TIMEOUT_SECONDS = 25.0
     ADD_DEVICE_MAX_REENTRIES = 2
     ADD_DEVICE_POLL_INTERVAL_SECONDS = 0.4
-    WDA_ERROR_SIGNATURES = (
-        "ECONNREFUSED",
-        "Could not proxy command to the remote server",
-        "socket hang up",
-        "A session is either terminated or not started",
-        "invalid session id",
-        "NoSuchDriverError",
-    )
+    WDA_ERROR_SIGNATURES = _WDA_ERROR_SIGNATURES
 
     GRID_VIEW_LOCATORS: Tuple[Locator, ...] = (
         (AppiumBy.ACCESSIBILITY_ID, "deviceTileGridCollectionView"),
@@ -558,59 +556,19 @@ class GHASession:
     @classmethod
     def _is_wda_connection_error(cls, exc: Exception) -> bool:
         """Return True if the exception indicates WDA (127.0.0.1:8100) or the Appium session disconnected."""
-        msg = str(exc)
-        return any(sig in msg for sig in cls.WDA_ERROR_SIGNATURES)
+        return _is_wda_conn_error(exc) or any(sig in str(exc) for sig in cls.WDA_ERROR_SIGNATURES)
 
     def _reconnect_wda_driver(self) -> bool:
         """Rebuild the Appium WebDriver session in-place when WDA (127.0.0.1:8100) disconnects."""
-        self._logger.warning(
-            "[WDA Reconnect] Detected dead WDA connection (127.0.0.1:8100). Rebuilding Appium WebDriver session..."
+        return rebuild_driver_in_place(
+            driver=self.driver,
+            appium_url=constants.APPIUM_SERVER_URL,
+            capabilities=constants.IOS_CAPABILITIES,
+            webdriver_cls=webdriver,
+            options_cls=AppiumOptions,
+            log=self._logger,
+            log_prefix="[WDA Reconnect]",
         )
-        device_tech_info = getattr(self.driver, "device_tech_info", None)
-        try:
-            self.driver.quit()
-        except Exception:
-            pass
-        try:
-            options = AppiumOptions()
-            options.load_capabilities(constants.IOS_CAPABILITIES)
-            lock_ctx = contextmanager(lambda: (yield))()
-            try:
-                import fcntl as _fcntl
-                import os as _os
-                import tempfile as _tempfile
-
-                @contextmanager
-                def _wda_lock():
-                    lf = open(_os.path.join(_tempfile.gettempdir(), "ios_automation_wda_init.lock"),
-                              "a+")
-                    try:
-                        _fcntl.flock(lf.fileno(), _fcntl.LOCK_EX)
-                        yield
-                    finally:
-                        try:
-                            _fcntl.flock(lf.fileno(), _fcntl.LOCK_UN)
-                        except OSError:
-                            pass
-                        lf.close()
-
-                lock_ctx = _wda_lock()
-            except Exception:
-                pass
-            with lock_ctx:
-                new_driver = webdriver.Remote(constants.APPIUM_SERVER_URL, options=options)
-            new_driver.implicitly_wait(getattr(constants, "DEFAULT_IMPLICIT_WAIT_SECONDS", 10.0))
-            if device_tech_info is not None:
-                new_driver.device_tech_info = device_tech_info
-            self.driver.__dict__.update(new_driver.__dict__)
-            self._logger.info(
-                f"[WDA Reconnect] Successfully re-established Appium/WDA session (session_id={self.driver.session_id})."
-            )
-            return True
-        except Exception as reconnect_err:
-            self._logger.error(
-                f"[WDA Reconnect] Failed to rebuild Appium WebDriver session: {reconnect_err}")
-            return False
 
     def _get_device_grid_view(self):
         """Locate the device grid collection view or fallback scrollable container (0s implicit wait)."""

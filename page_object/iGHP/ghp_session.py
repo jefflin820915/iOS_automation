@@ -31,6 +31,11 @@ from page_object.iGHP.ghp_device_setting_page import GHPDeviceSettingPage
 from utils import logging_utils
 from utils.cambrionix_utils import CambrionixUtils
 from utils.camera_reset_utils import DeviceResetUtils
+from utils.wda_utils import (
+    WDA_ERROR_SIGNATURES as _WDA_ERROR_SIGNATURES,
+    is_wda_connection_error as _is_wda_conn_error,
+    rebuild_driver_in_place,
+)
 
 IOS_PREDICATE_BY = getattr(AppiumBy, "IOS_PREDICATE", "-ios predicate string")
 IOS_CLASS_CHAIN_BY = getattr(AppiumBy, "IOS_CLASS_CHAIN", "-ios class chain")
@@ -40,14 +45,7 @@ class GHPSession:
     """Central entry point managing GoogleHomeAPISampleIOS (`iGHP`) lifecycle and sub-page objects."""
 
     EMERGENCY_REMOVE_ATTEMPTS: int = 2
-    WDA_ERROR_SIGNATURES: Tuple[str, ...] = (
-        "ECONNREFUSED",
-        "Could not proxy command to the remote server",
-        "socket hang up",
-        "A session is either terminated or not started",
-        "invalid session id",
-        "NoSuchDriverError",
-    )
+    WDA_ERROR_SIGNATURES: Tuple[str, ...] = _WDA_ERROR_SIGNATURES
 
     SCROLL_VIEW_LOCATORS: Tuple[Tuple[str, str], ...] = (
         (IOS_PREDICATE_BY, 'type == "XCUIElementTypeScrollView" AND visible == 1'),
@@ -149,62 +147,20 @@ class GHPSession:
 
     @classmethod
     def _is_wda_connection_error(cls, exc: Exception) -> bool:
-        msg = str(exc)
-        return any(sig in msg for sig in cls.WDA_ERROR_SIGNATURES)
+        return _is_wda_conn_error(exc) or any(sig in str(exc) for sig in cls.WDA_ERROR_SIGNATURES)
 
     def _reconnect_wda_driver(self) -> bool:
         """Rebuild the Appium WebDriver session in-place when WDA disconnects."""
-        self._logger.warning(
-            "[WDA Reconnect] Detected dead WDA connection. Rebuilding Appium WebDriver session..."
+        return rebuild_driver_in_place(
+            driver=self.driver,
+            appium_url=constants.APPIUM_SERVER_URL,
+            capabilities=constants.IOS_CAPABILITIES,
+            webdriver_cls=webdriver,
+            options_cls=AppiumOptions,
+            log=self._logger,
+            log_prefix="[WDA Reconnect]",
+            extra_attrs={"_active_app_bundle_id": get_ghp_bundle_id()},
         )
-        device_tech_info = getattr(self.driver, "device_tech_info", None)
-        ghp_version_info = getattr(self.driver, "_ghp_version_info", None)
-        try:
-            self.driver.quit()
-        except Exception:
-            pass
-        try:
-            options = AppiumOptions()
-            options.load_capabilities(constants.IOS_CAPABILITIES)
-            lock_ctx = contextmanager(lambda: (yield))()
-            try:
-                import fcntl as _fcntl
-                import os as _os
-                import tempfile as _tempfile
-
-                @contextmanager
-                def _wda_lock():
-                    lf = open(_os.path.join(_tempfile.gettempdir(), "ios_automation_wda_init.lock"),
-                              "a+")
-                    try:
-                        _fcntl.flock(lf.fileno(), _fcntl.LOCK_EX)
-                        yield
-                    finally:
-                        try:
-                            _fcntl.flock(lf.fileno(), _fcntl.LOCK_UN)
-                        except OSError:
-                            pass
-                        lf.close()
-
-                lock_ctx = _wda_lock()
-            except Exception:
-                pass
-            with lock_ctx:
-                new_driver = webdriver.Remote(constants.APPIUM_SERVER_URL, options=options)
-            new_driver.implicitly_wait(getattr(constants, "DEFAULT_IMPLICIT_WAIT_SECONDS", 10.0))
-            setattr(new_driver, "_active_app_bundle_id", get_ghp_bundle_id())
-            if device_tech_info is not None:
-                new_driver.device_tech_info = device_tech_info
-            if ghp_version_info is not None:
-                setattr(new_driver, "_ghp_version_info", ghp_version_info)
-            self.driver.__dict__.update(new_driver.__dict__)
-            self._logger.info(
-                f"[WDA Reconnect] Re-established Appium/WDA session (session_id={self.driver.session_id})."
-            )
-            return True
-        except Exception as err:
-            self._logger.error(f"[WDA Reconnect] Failed to rebuild Appium WebDriver session: {err}")
-            return False
 
     def ensure_device_unlocked(self) -> bool:
         """Ensure iOS screen is unlocked before launching or interacting with GHP Sample App."""
@@ -271,6 +227,8 @@ class GHPSession:
     def stop_ghp(self) -> bool:
         """Terminate GoogleHomeAPISampleIOS (`iGHP`), with WDA disconnect self-healing."""
         sess = GHPSession._resolve_session(self)
+        if getattr(sess.driver, "_wda_session_dead", False):
+            return False
         bundle_id = get_ghp_bundle_id()
         not_running_state = getattr(constants, "APP_STATE_NOT_RUNNING", 1)
         try:
@@ -800,9 +758,15 @@ class GHPSession:
 
     def _open_device_details_via_long_press(self, device_name: str) -> bool:
         """Fallback for offline devices: long-press tile on Devices tab -> click 'Device Details...'."""
+        from utils.wda_utils import recover_or_raise_wda
+
         dev_page = GHPDevicePage._resolve_page(self)
-        dev_page.go_to_tab("Devices")
-        hit = dev_page._locate_device_tile_with_scroll(device_name, max_scrolls=6)
+        on_devices_tab = dev_page.go_to_tab("Devices")
+        if on_devices_tab or dev_page._is_tab_bar_visible():
+            hit = dev_page._locate_device_tile_with_scroll(device_name, max_scrolls=4)
+        else:
+            # Not on Devices tab at all: check currently visible tiles once instead of blind-scrolling wrong view
+            hit = dev_page._find_visible_tile_for_name(device_name)
         if hit is None:
             return False
         tile, title, _status = hit
@@ -830,6 +794,7 @@ class GHPSession:
                         time.sleep(1.5)
                         return True
         except WebDriverException as err:
+            recover_or_raise_wda(self, err, stage="long-press Device Details")
             self._logger.warning(f"[Emergency Teardown] Long-press fallback failed: {err}")
         return False
 

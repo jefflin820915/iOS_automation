@@ -12,6 +12,9 @@ from appium.options.common import AppiumOptions
 from appium.webdriver.webdriver import WebDriver
 from common import constants
 from utils import logging_utils
+from utils.wda_utils import WDA_ERROR_SIGNATURES as _WDA_ERROR_SIGNATURES
+from utils.wda_utils import is_wda_connection_error as _is_wda_conn_error
+from utils.wda_utils import rebuild_driver_in_place
 
 logger = logging_utils.get_logger(__name__, "screen_recorder")
 
@@ -161,17 +164,7 @@ class ScreenRecorder:
       Node.js with `FATAL ERROR: Zone Allocation failed - process out of memory`).
     """
 
-    WDA_ERROR_SIGNATURES = (
-        "ECONNREFUSED",
-        "ECONNRESET",
-        "Remote host closed connection",
-        "Connection aborted",
-        "Could not proxy command to the remote server",
-        "socket hang up",
-        "A session is either terminated or not started",
-        "invalid session id",
-        "NoSuchDriverError",
-    )
+    WDA_ERROR_SIGNATURES = _WDA_ERROR_SIGNATURES
 
     def __init__(self, output_dir: str = "Additional log"):
         """Initializes the ScreenRecorder.
@@ -187,56 +180,20 @@ class ScreenRecorder:
     @classmethod
     def _is_wda_connection_error(cls, exc: Exception) -> bool:
         """Return True if the exception indicates WDA (127.0.0.1:8100) or the Appium session disconnected."""
-        msg = str(exc)
-        return any(sig in msg for sig in cls.WDA_ERROR_SIGNATURES)
+        return _is_wda_conn_error(exc) or any(sig in str(exc) for sig in cls.WDA_ERROR_SIGNATURES)
 
     @staticmethod
     def _reconnect_driver_in_place(driver: WebDriver) -> bool:
         """Rebuild the Appium WebDriver session in-place so all existing driver references heal automatically."""
-        logger.warning(
-            "[ScreenRecorder] Detected dead WDA/Appium connection. Rebuilding Appium WebDriver session..."
+        return rebuild_driver_in_place(
+            driver=driver,
+            appium_url=constants.APPIUM_SERVER_URL,
+            capabilities=constants.IOS_CAPABILITIES,
+            webdriver_cls=webdriver,
+            options_cls=AppiumOptions,
+            log=logger,
+            log_prefix="[ScreenRecorder]",
         )
-        device_tech_info = getattr(driver, "device_tech_info", None)
-        try:
-            driver.quit()
-        except Exception:
-            pass
-        try:
-            options = AppiumOptions()
-            options.load_capabilities(constants.IOS_CAPABILITIES)
-            try:
-                import fcntl as _fcntl
-                import tempfile as _tempfile
-
-                lock_f = open(os.path.join(_tempfile.gettempdir(), "ios_automation_wda_init.lock"),
-                              "a+")
-                _fcntl.flock(lock_f.fileno(), _fcntl.LOCK_EX)
-            except Exception:
-                lock_f = None
-            try:
-                new_driver = webdriver.Remote(constants.APPIUM_SERVER_URL, options=options)
-            finally:
-                if lock_f is not None:
-                    try:
-                        _fcntl.flock(lock_f.fileno(), _fcntl.LOCK_UN)
-                    except Exception:
-                        pass
-                    try:
-                        lock_f.close()
-                    except Exception:
-                        pass
-            new_driver.implicitly_wait(getattr(constants, "DEFAULT_IMPLICIT_WAIT_SECONDS", 10.0))
-            if device_tech_info is not None:
-                new_driver.device_tech_info = device_tech_info
-            driver.__dict__.update(new_driver.__dict__)
-            logger.info(
-                f"[ScreenRecorder] Successfully re-established Appium/WDA session (session_id={driver.session_id})."
-            )
-            return True
-        except Exception as reconnect_err:
-            logger.error(
-                f"[ScreenRecorder] Failed to rebuild Appium WebDriver session: {reconnect_err}")
-            return False
 
     def start_recording(
             self,
@@ -344,6 +301,12 @@ class ScreenRecorder:
         """
         if not driver or not self._is_recording:
             logger.warning("[ScreenRecorder] Recording is not active or driver is None.")
+            return None
+        if getattr(driver, "_wda_session_dead", False):
+            logger.warning(
+                "[ScreenRecorder] Skipping stop_recording: Appium/WDA session is already dead.")
+            self._is_recording = False
+            self._started_at = None
             return None
 
         elapsed = time.time() - self._started_at if self._started_at else 0.0

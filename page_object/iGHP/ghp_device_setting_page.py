@@ -12,6 +12,7 @@ from common import constants
 from common.base_page import BasePage
 from page_object.iGHP.ghp_device_page import get_ghp_bundle_id
 from utils import logging_utils
+from utils.wda_utils import is_wda_connection_error, recover_or_raise_wda
 
 IOS_PREDICATE_BY = getattr(AppiumBy, "IOS_PREDICATE", "-ios predicate string")
 IOS_CLASS_CHAIN_BY = getattr(AppiumBy, "IOS_CLASS_CHAIN", "-ios class chain")
@@ -258,12 +259,13 @@ class GHPDeviceSettingPage(BasePage):
                 "mobile: dragFromToForDuration",
                 {"duration": 0.30, "fromX": cx, "fromY": from_y, "toX": cx, "toY": to_y},
             )
-        except WebDriverException:
+        except WebDriverException as err:
+            recover_or_raise_wda(self, err, stage="scroll_settings")
             try:
                 swipe_dir = "up" if direction == "down" else "down"
                 self.driver.execute_script("mobile: swipe", {"direction": swipe_dir})
-            except WebDriverException:
-                pass
+            except WebDriverException as err2:
+                recover_or_raise_wda(self, err2, stage="scroll_settings_swipe")
         time.sleep(0.6)
 
     def _get_settings_scroll_signature(self, skip_player_check: bool = False) -> Tuple[
@@ -277,7 +279,8 @@ class GHPDeviceSettingPage(BasePage):
             for cls_name in ("XCUIElementTypeStaticText", "XCUIElementTypeButton"):
                 try:
                     elems = self.driver.find_elements(AppiumBy.CLASS_NAME, cls_name)
-                except WebDriverException:
+                except WebDriverException as err:
+                    recover_or_raise_wda(self, err, stage="settings_scroll_signature")
                     continue
                 for el in elems[-4:]:
                     try:
@@ -348,7 +351,8 @@ class GHPDeviceSettingPage(BasePage):
             try:
                 all_texts = self.driver.find_elements(AppiumBy.CLASS_NAME,
                                                       "XCUIElementTypeStaticText")
-            except WebDriverException:
+            except WebDriverException as err:
+                recover_or_raise_wda(self, err, stage="collect_settings_kv")
                 all_texts = []
 
             paired_items: List[Tuple[WebElement, str, Optional[str]]] = []
@@ -616,7 +620,8 @@ class GHPDeviceSettingPage(BasePage):
             for idx, (by, query) in enumerate(locators):
                 try:
                     elems = self.driver.find_elements(by, query)
-                except WebDriverException:
+                except WebDriverException as err:
+                    recover_or_raise_wda(self, err, stage="find_decommission_btn")
                     continue
                 for el in elems:
                     score = self._evaluate_decommission_candidate(el, win_w, win_h)
@@ -672,7 +677,8 @@ class GHPDeviceSettingPage(BasePage):
             try:
                 p_elems = self.driver.find_elements(IOS_PREDICATE_BY, player_pred)
                 on_player = any(e.is_displayed() for e in p_elems)
-            except WebDriverException:
+            except WebDriverException as err:
+                recover_or_raise_wda(self, err, stage="check_camera_player_screen")
                 on_player = False
             if not on_player:
                 return False
@@ -1455,10 +1461,12 @@ class GHPDeviceSettingPage(BasePage):
         )
         from page_object.iGHP.ghp_device_page import GHPDevicePage
 
+        on_devices_tab = False
         try:
-            GHPDevicePage.go_to_tab(sess, "Devices")
-        except Exception:
-            pass
+            on_devices_tab = bool(GHPDevicePage.go_to_tab(sess, "Devices"))
+        except Exception as err:
+            if is_wda_connection_error(err):
+                raise
 
         opened = False
         for cand in candidates:
@@ -1466,8 +1474,38 @@ class GHPDeviceSettingPage(BasePage):
                 if sess._open_device_details_via_long_press(cand):
                     opened = True
                     break
-            except Exception:
+            except Exception as err:
+                if is_wda_connection_error(err):
+                    raise
                 continue
+        if (
+                not opened
+                and not on_devices_tab
+                and not getattr(self.driver, "_wda_session_dead", False)
+                and hasattr(sess, "stop_ghp")
+                and hasattr(sess, "start_ghp")
+        ):
+            self._logger.warning(
+                "[GHP Settings] 'Devices' tab was unreachable (Settings UI may have frozen); "
+                "restarting iGHP once to recover Devices tab for Decommission..."
+            )
+            try:
+                sess.stop_ghp()
+                time.sleep(1.0)
+                if sess.start_ghp():
+                    GHPDevicePage.go_to_tab(sess, "Devices")
+                    for cand in candidates:
+                        try:
+                            if sess._open_device_details_via_long_press(cand):
+                                opened = True
+                                break
+                        except Exception as err:
+                            if is_wda_connection_error(err):
+                                raise
+                            continue
+            except Exception as err:
+                if is_wda_connection_error(err):
+                    raise
         if not opened:
             return None
 
@@ -1570,15 +1608,11 @@ class GHPDeviceSettingPage(BasePage):
                         decom_btn = page._open_device_details_fallback_for_decommission(owner=self)
 
             if decom_btn is None:
-                if decommission_attempt == 1:
-                    decom_btn = page._open_device_details_fallback_for_decommission(owner=self)
-                if decom_btn is None:
-                    page._log_decommission_probe_diagnostics()
-                    msg = "Failed to locate 'Decommission' button on GHP Settings page."
-                    page._logger.error(msg)
-                    BasePage.capture_failure_screenshot(page.driver, reason=msg, force=False,
-                                                        lock=True)
-                    raise AssertionError(msg)
+                page._log_decommission_probe_diagnostics()
+                msg = "Failed to locate 'Decommission' button on GHP Settings page."
+                page._logger.error(msg)
+                BasePage.capture_failure_screenshot(page.driver, reason=msg, force=False, lock=True)
+                raise AssertionError(msg)
 
             rect = None
             try:

@@ -1,10 +1,12 @@
 """Session Page Object managing AT&T Connected Life lifecycle (relaunch every 10 runs) and sub-pages."""
+
 import time
 from typing import Any, Dict, Optional
 from appium import webdriver
 from appium.options.common import AppiumOptions
 from appium.webdriver.webdriver import WebDriver
 from selenium.common.exceptions import WebDriverException
+
 from common import constants
 from common.base_page import BasePage
 from page_object.Partner.ATT.att_account_page import ATTAccountPage
@@ -13,19 +15,18 @@ from page_object.Partner.ATT.att_common import DEFAULT_ATT_RELAUNCH_INTERVAL, re
 from page_object.Partner.ATT.att_devices_page import ATTDevicesPage
 from page_object.Partner.ATT.att_room_page import ATTRoomPage
 from utils import logging_utils
+from utils.wda_utils import (
+    WDA_ERROR_SIGNATURES as _WDA_ERROR_SIGNATURES,
+    is_wda_connection_error as _is_wda_conn_error,
+    rebuild_driver_in_place,
+)
 
 
 class ATTSession:
     """Central entry point managing AT&T Connected Life (`att`) lifecycle and sub-page objects."""
+
     DEFAULT_RELAUNCH_INTERVAL: int = DEFAULT_ATT_RELAUNCH_INTERVAL
-    WDA_ERROR_SIGNATURES = (
-        "ECONNREFUSED",
-        "Could not proxy command to the remote server",
-        "socket hang up",
-        "A session is either terminated or not started",
-        "invalid session id",
-        "NoSuchDriverError",
-    )
+    WDA_ERROR_SIGNATURES = _WDA_ERROR_SIGNATURES
 
     def __init__(self, driver: WebDriver) -> None:
         self.driver = driver
@@ -39,6 +40,7 @@ class ATTSession:
         self.last_device_status: str = "UNKNOWN"
         self.last_google_account: str = ""
         self.device_tech_info: Dict[str, str] = {}
+
         bundle_id = resolve_att_bundle_id(driver)
         constants.ACTIVE_APP_BUNDLE_ID = bundle_id
         if driver is not None:
@@ -46,6 +48,7 @@ class ATTSession:
                 setattr(driver, "_active_app_bundle_id", bundle_id)
             except Exception:
                 pass
+
         for cls in (ATTDevicesPage, ATTRoomPage, ATTCameraLivePage, ATTAccountPage):
             page_instance = cls(driver)
             page_instance.session = self
@@ -71,31 +74,25 @@ class ATTSession:
 
     @classmethod
     def _is_wda_connection_error(cls, exc: Exception) -> bool:
-        msg = str(exc)
-        return any(sig in msg for sig in cls.WDA_ERROR_SIGNATURES)
+        return _is_wda_conn_error(exc) or any(sig in str(exc) for sig in cls.WDA_ERROR_SIGNATURES)
 
     def _reconnect_wda_driver(self) -> bool:
         """Rebuild Appium WebDriver session in-place if WDA disconnects during long unattended loops."""
-        self._logger.warning("[WDA Reconnect] Rebuilding Appium WebDriver session for AT&T...")
-        try:
-            self.driver.quit()
-        except Exception:
-            pass
-        try:
-            options = AppiumOptions()
-            options.load_capabilities(constants.IOS_CAPABILITIES)
-            new_driver = webdriver.Remote(constants.APPIUM_SERVER_URL, options=options)
-            new_driver.implicitly_wait(getattr(constants, "DEFAULT_IMPLICIT_WAIT_SECONDS", 10.0))
-            bundle_id = resolve_att_bundle_id(new_driver)
-            setattr(new_driver, "_active_app_bundle_id", bundle_id)
-            self.driver.__dict__.update(new_driver.__dict__)
-            self._logger.info(
-                f"[WDA Reconnect] Re-established WDA session (session_id={self.driver.session_id})."
-            )
-            return True
-        except Exception as err:
-            self._logger.error(f"[WDA Reconnect] Failed to rebuild WDA session: {err}")
-            return False
+        ok = rebuild_driver_in_place(
+            driver=self.driver,
+            appium_url=constants.APPIUM_SERVER_URL,
+            capabilities=constants.IOS_CAPABILITIES,
+            webdriver_cls=webdriver,
+            options_cls=AppiumOptions,
+            log=self._logger,
+            log_prefix="[WDA Reconnect]",
+        )
+        if ok:
+            try:
+                setattr(self.driver, "_active_app_bundle_id", resolve_att_bundle_id(self.driver))
+            except Exception:
+                pass
+        return ok
 
     def ensure_device_unlocked(self) -> bool:
         sess = ATTSession._resolve_session(self)
@@ -133,6 +130,7 @@ class ATTSession:
             sess._logger.info(
                 f"AT&T Connected Life ('{bundle_id}') is already active in foreground.")
             return True
+
         sess._logger.info(f"Starting AT&T Connected Life ('{bundle_id}') on iOS...")
         try:
             sess.driver.activate_app(bundle_id)
@@ -142,6 +140,7 @@ class ATTSession:
             else:
                 sess._logger.error(f"Failed to activate AT&T app: {err}")
                 return False
+
         start_ts = time.time()
         while (time.time() - start_ts) < timeout:
             if sess._is_att_running():
@@ -153,6 +152,7 @@ class ATTSession:
             except WebDriverException:
                 pass
             time.sleep(0.8)
+
         sess._logger.error(
             f"Timed out after {timeout}s waiting for AT&T Connected Life to foreground.")
         return False
@@ -189,6 +189,7 @@ class ATTSession:
             relaunch_interval: Optional[int] = None,
     ) -> bool:
         """Prepare AT&T app for the current iteration, relaunching every `relaunch_interval` runs (default 10).
+
         - Iterations 1, 11, 21, ... (`(iter - 1) % 10 == 0`): full terminate + relaunch.
         - Iterations 2..10, 12..20, ...: keep app running without terminating, ensure foreground
           and return cleanly to the `Devices` tab (with emergency relaunch only if recovery fails).
@@ -203,6 +204,7 @@ class ATTSession:
         else:
             sess._run_counter += 1
             iter_num = sess._run_counter
+
         interval = int(
             relaunch_interval
             if relaunch_interval is not None
@@ -210,6 +212,7 @@ class ATTSession:
         )
         interval = max(1, interval)
         should_relaunch = (iter_num == 1) or ((iter_num - 1) % interval == 0)
+
         if should_relaunch:
             sess._logger.info(
                 f"[ATT Lifecycle] Iteration #{iter_num} (relaunch every {interval} runs): "
@@ -220,6 +223,7 @@ class ATTSession:
                 return False
             ATTDevicesPage.go_to_devices_tab(sess)
             return True
+
         remaining = interval - ((iter_num - 1) % interval)
         sess._logger.info(
             f"[ATT Lifecycle] Iteration #{iter_num} (relaunch every {interval} runs, "

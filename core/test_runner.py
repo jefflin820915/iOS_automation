@@ -52,6 +52,11 @@ from utils.drive_uploader import DriveUploader
 from utils.environment_utils import log_all_version_information, get_wifi_information
 from utils.screen_recorder import ScreenRecorder
 from utils.gemini_reporter import GeminiReporter
+from utils.wda_utils import (
+    WDA_ERROR_SIGNATURES as _WDA_ERROR_SIGNATURES,
+    is_wda_connection_error,
+    rebuild_driver_in_place,
+)
 from utils import csv_report
 
 logger = logging_utils.get_logger(__name__, "runner")
@@ -573,52 +578,35 @@ class MultiProjectTestRunner:
             pass
         return fn(driver)
 
-    WDA_ERROR_SIGNATURES: Tuple[str, ...] = (
-        "ECONNREFUSED",
-        "ECONNRESET",
-        "Remote host closed connection",
-        "Connection aborted",
-        "Could not proxy command to the remote server",
-        "socket hang up",
-        "A session is either terminated or not started",
-        "invalid session id",
-        "NoSuchDriverError",
-    )
+    WDA_ERROR_SIGNATURES: Tuple[str, ...] = _WDA_ERROR_SIGNATURES
 
-    def _preflight_heal_wda_and_dismiss_system_modals(self, current_app: str) -> None:
-        """Verify WDA session is alive (rebuilding under lock if dead), unlock screen, and clear stray modals."""
+    def _preflight_heal_wda_and_dismiss_system_modals(self, current_app: str) -> bool:
+        """Verify WDA session is alive (rebuilding under lock with retries if dead), unlock screen, and clear stray modals."""
         if self.driver is None:
-            return
+            return True
         # 1. WDA session health probe & locked in-place rebuild
-        if hasattr(self.driver, "get_window_size"):
+        need_rebuild = bool(getattr(self.driver, "_wda_session_dead", False))
+        if not need_rebuild and hasattr(self.driver, "get_window_size"):
             try:
                 self.driver.get_window_size()
             except Exception as probe_err:
-                if any(sig in str(probe_err) for sig in self.WDA_ERROR_SIGNATURES):
-                    logger.warning(
-                        f"[PRE-FLIGHT] Dead WDA session detected before iteration ({probe_err}); "
-                        "rebuilding Appium WebDriver session under lock..."
-                    )
-                    try:
-                        self.driver.quit()
-                    except Exception:
-                        pass
-                    try:
-                        options = AppiumOptions()
-                        options.load_capabilities(constants.IOS_CAPABILITIES)
-                        with self._interprocess_lock("ios_automation_wda_init.lock"):
-                            new_driver = webdriver.Remote(constants.APPIUM_SERVER_URL,
-                                                          options=options)
-                        new_driver.implicitly_wait(
-                            getattr(constants, "DEFAULT_IMPLICIT_WAIT_SECONDS", 10.0)
-                        )
-                        self.driver.__dict__.update(new_driver.__dict__)
-                        self._activate_app_context(current_app)
-                        logger.info(
-                            "[PRE-FLIGHT] Successfully rebuilt Appium/WDA session in-place.")
-                    except Exception as rebuild_err:
-                        logger.error(f"[PRE-FLIGHT] Failed rebuilding WDA session: {rebuild_err}")
-                        return
+                if is_wda_connection_error(probe_err) or any(
+                        sig in str(probe_err) for sig in self.WDA_ERROR_SIGNATURES
+                ):
+                    need_rebuild = True
+        if need_rebuild:
+            rebuilt = rebuild_driver_in_place(
+                driver=self.driver,
+                appium_url=constants.APPIUM_SERVER_URL,
+                capabilities=constants.IOS_CAPABILITIES,
+                webdriver_cls=webdriver,
+                options_cls=AppiumOptions,
+                log=logger,
+                log_prefix="[PRE-FLIGHT]",
+            )
+            if not rebuilt:
+                return False
+            self._activate_app_context(current_app)
 
         # 2. Ensure iPhone screen is unlocked
         if hasattr(self.driver, "is_locked"):
@@ -682,6 +670,7 @@ class MultiProjectTestRunner:
                     self.driver.implicitly_wait(default_wait)
                 except Exception:
                     pass
+        return True
 
     @staticmethod
     def _csv_accepts_param(param: str) -> bool:
@@ -1514,9 +1503,14 @@ class MultiProjectTestRunner:
                                                             f"LOG_{current_ts}_syslog.log")
                             self.syslog_collector = SyslogCollector(self.udid, case_syslog_path)
                             self.syslog_collector.start()
-                        self._preflight_heal_wda_and_dismiss_system_modals(current_app)
-                        cambrionix_active = self._is_cambrionix_active_for_app(current_app,
-                                                                               current_device)
+                        preflight_ok = self._preflight_heal_wda_and_dismiss_system_modals(
+                            current_app)
+                        preflight_wda_dead = preflight_ok is False
+                        cambrionix_active = (
+                            False
+                            if preflight_wda_dead
+                            else self._is_cambrionix_active_for_app(current_app, current_device)
+                        )
                         if cambrionix_active:
                             CambrionixUtils.clear_iteration_powered_off(iteration)
                             self._active_cambrionix_device = current_device
@@ -1533,17 +1527,18 @@ class MultiProjectTestRunner:
                                 logger.warning(
                                     f"[CAMBRIONIX] [Iter #{iteration}] Failed powering on '{current_device}'; continuing..."
                                 )
-                        self._start_device_log(
-                            current_device,
-                            case_main_log_dir,
-                            current_ts,
-                            adb_serial_override=current_adb_serial,
-                            iteration=iteration,
-                        )
+                        if not preflight_wda_dead:
+                            self._start_device_log(
+                                current_device,
+                                case_main_log_dir,
+                                current_ts,
+                                adb_serial_override=current_adb_serial,
+                                iteration=iteration,
+                            )
                         if cambrionix_active:
                             self._wait_cambrionix_boot(CambrionixUtils.get_boot_wait_s())
                         screen_recorder = ScreenRecorder(output_dir=case_additional_log_dir)
-                        if self.driver:
+                        if self.driver and not preflight_wda_dead:
                             try:
                                 if screen_recorder.start_recording(self.driver):
                                     logger.info(
@@ -1594,6 +1589,12 @@ class MultiProjectTestRunner:
                             "runs"
                         ] += 1
                         try:
+                            if preflight_wda_dead:
+                                wda_err = RuntimeError(
+                                    f"Pre-flight Appium/WDA session recovery failed for UDID '{self.udid or '<auto>'}'"
+                                )
+                                setattr(wda_err, "failure_stage", "PREFLIGHT_WDA_RECONNECT")
+                                raise wda_err
                             test_method()
                             elapsed = time.time() - start_time
                             BasePage.reset_failure_screenshot_state(self.driver,
@@ -1616,7 +1617,7 @@ class MultiProjectTestRunner:
                             )
                             total_failed += 1
                             self._app_stats[current_app]["failed"] += 1
-                            if self.driver:
+                            if self.driver and not getattr(self.driver, "_wda_session_dead", False):
                                 captured_shot = getattr(self.driver, "_failure_screenshot_captured",
                                                         None)
                                 if captured_shot and os.path.isfile(captured_shot):
@@ -1707,8 +1708,10 @@ class MultiProjectTestRunner:
                                 self._apply_app_version_fields(current_app)
 
                             keep_app_open_after_wifi = current_app == "att"
+                            wda_is_dead = bool(
+                                self.driver and getattr(self.driver, "_wda_session_dead", False))
                             if not self._env_collected_by_app.get(current_app,
-                                                                  False) and self.driver:
+                                                                  False) and self.driver and not wda_is_dead:
                                 try:
                                     logger.info(
                                         f"[ENV INFO] First '{current_app}' testcase completed, collecting full environment info..."
@@ -1799,7 +1802,7 @@ class MultiProjectTestRunner:
                                         self._env_collected_by_app.get(a, False) for a in
                                         self.app_names
                                     )
-                            elif self.driver:
+                            elif self.driver and not wda_is_dead:
                                 need_wifi_refresh = (
                                         test_status != "PASS"
                                         or not self.wifi_ssid
@@ -1932,6 +1935,11 @@ class MultiProjectTestRunner:
                                 app_name=current_app
                             )
                             self._completed_case_dirs.append(case_dir)
+                            if preflight_wda_dead and self.count is None:
+                                logger.warning(
+                                    "[PRE-FLIGHT] Waiting 15s before next iteration so iPhone USB / WDA can recover..."
+                                )
+                                time.sleep(15.0)
         except KeyboardInterrupt:
             logger.info(
                 "\n[INTERRUPT] Received KeyboardInterrupt (Ctrl+C). Terminating test execution gracefully...")

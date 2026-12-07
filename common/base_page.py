@@ -79,6 +79,7 @@ class BasePage:
                 setattr(driver, "_failure_screenshot_target", target_path)
             setattr(driver, "_failure_screenshot_captured", None)
             setattr(driver, "_failure_screenshot_locked", False)
+            setattr(driver, "_wda_inline_reconnects", 0)
         except Exception:
             pass
 
@@ -107,6 +108,13 @@ class BasePage:
         if driver is None or not hasattr(driver, "save_screenshot"):
             return None
         logger = logging_utils.get_logger(__name__, "page_object")
+        if getattr(driver, "_wda_session_dead", False):
+            already = getattr(driver, "_failure_screenshot_captured", None)
+            if already and os.path.isfile(already):
+                return already
+            logger.warning(
+                f"[Screenshot] Skipping screenshot ({reason}): Appium/WDA session is already dead.")
+            return None
         try:
             already_captured = getattr(driver, "_failure_screenshot_captured", None)
             is_locked = bool(getattr(driver, "_failure_screenshot_locked", False))
