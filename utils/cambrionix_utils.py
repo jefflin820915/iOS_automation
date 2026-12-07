@@ -31,6 +31,7 @@ DEFAULT_PI_PASSWORD = "nesthome"
 DEFAULT_HUB_NAME = "cambrionix-y3ee"
 DEFAULT_BOOT_WAIT_SECONDS = 20.0
 DEFAULT_POWER_OFF_WAIT_SECONDS = 3.0
+DEFAULT_POST_DECOMMISSION_WAIT_SECONDS = 30.0
 DEFAULT_SSH_TIMEOUT_SECONDS = 25.0
 DEFAULT_REMOTE_LOG_DIR = "/tmp/ios_automation_device_logs"
 DEFAULT_REMOTE_LOG_COMMAND = "catch_log"
@@ -82,6 +83,7 @@ class CambrionixUtils:
     _active_pre_poweroff_hooks: List[Callable[[], None]] = []
     _hook_lock = threading.Lock()
     _last_powered_off_iteration: Optional[int] = None
+    _last_decommission_completed_at: Optional[float] = None
     _discovered_remote_bin_dirs: List[str] = []
 
     @classmethod
@@ -90,6 +92,7 @@ class CambrionixUtils:
         with cls._hook_lock:
             cls._active_pre_poweroff_hooks.clear()
         cls._last_powered_off_iteration = None
+        cls._last_decommission_completed_at = None
         cls._discovered_remote_bin_dirs = []
 
     @classmethod
@@ -124,10 +127,60 @@ class CambrionixUtils:
     def clear_iteration_powered_off(cls, iteration: Optional[int] = None) -> None:
         if iteration is None or cls._last_powered_off_iteration == int(iteration):
             cls._last_powered_off_iteration = None
+        cls._last_decommission_completed_at = None
 
     @classmethod
     def was_iteration_powered_off(cls, iteration: Optional[int]) -> bool:
         return iteration is not None and cls._last_powered_off_iteration == int(iteration)
+
+    @classmethod
+    def mark_decommission_completed(cls, device_name: Optional[str] = None) -> None:
+        """Record when UI Decommission/Remove completed so Cambrionix waits for factory-reset reboot before cutting power."""
+        cls._last_decommission_completed_at = time.time()
+        logger.debug(f"[CAMBRIONIX] Marked Decommission completed for '{device_name or 'camera'}'.")
+
+    @staticmethod
+    def get_post_decommission_wait_s() -> float:
+        return max(
+            0.0,
+            float(
+                getattr(
+                    constants,
+                    "CAMBRIONIX_POST_DECOMMISSION_WAIT_SECONDS",
+                    DEFAULT_POST_DECOMMISSION_WAIT_SECONDS,
+                )
+            ),
+        )
+
+    @classmethod
+    def wait_for_post_decommission_settle(
+            cls,
+            device_name: Optional[str] = None,
+            wait_s: Optional[float] = None,
+    ) -> float:
+        """Sleep any remaining settle window after Decommission so the camera finishes factory reset before power_off."""
+        completed_at = cls._last_decommission_completed_at
+        cls._last_decommission_completed_at = None
+        if completed_at is None:
+            return 0.0
+        target_wait = cls.get_post_decommission_wait_s() if wait_s is None else max(0.0,
+                                                                                    float(wait_s))
+        if target_wait <= 0.0:
+            return 0.0
+        elapsed = max(0.0, time.time() - completed_at)
+        remaining = target_wait - elapsed
+        if remaining > 0.05:
+            logger.info(
+                f"[CAMBRIONIX] Waiting {remaining:.1f}s after Decommission "
+                f"({elapsed:.1f}s elapsed / {target_wait:.0f}s target) so '{device_name or 'camera'}' "
+                "finishes factory-reset reboot before cutting power..."
+            )
+            time.sleep(remaining)
+            return remaining
+        logger.debug(
+            f"[CAMBRIONIX] Post-decommission settle already satisfied ({elapsed:.1f}s >= {target_wait:.0f}s)."
+        )
+        return 0.0
 
     @staticmethod
     def _normalize_device_name(name: Optional[str]) -> str:
@@ -922,15 +975,19 @@ class CambrionixUtils:
             reason: str = "post-test cleanup",
             notify_log_hooks: bool = True,
     ) -> bool:
-        """Stop active remote log capture (preserving remote file on Pi) and power OFF `device_name`'s port(s)."""
-        if notify_log_hooks:
-            cls.notify_pre_power_off()
+        """Wait for post-decommission factory reset, stop remote log capture, and power OFF `device_name`'s port(s)."""
         ports = cls.resolve_ports_for_device(device_name)
         if not ports:
+            cls._last_decommission_completed_at = None
+            if notify_log_hooks:
+                cls.notify_pre_power_off()
             logger.warning(
                 f"[CAMBRIONIX] No Cambrionix port mapped for '{device_name}'; skipping port power_off ({reason})."
             )
             return True
+        cls.wait_for_post_decommission_settle(device_name=device_name)
+        if notify_log_hooks:
+            cls.notify_pre_power_off()
         return cls.power_off_ports(ports, verify=True, context=f"{device_name}:{reason}")
 
 

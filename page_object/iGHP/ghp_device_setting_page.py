@@ -1694,5 +1694,14 @@ class GHPDeviceSettingPage(BasePage):
         page._logger.info("Confirmed 'Decommission'. Waiting for device removal to complete...")
         time.sleep(1.5)
         page._return_to_devices_tab_after_decommission(wait_seconds=12.0)
+        try:
+            from utils.cambrionix_utils import CambrionixUtils
+
+            dev_name = getattr(self, "device_name", None) or getattr(
+                getattr(self, "session", None), "device_name", None
+            )
+            CambrionixUtils.mark_decommission_completed(dev_name)
+        except Exception:
+            pass
         page._logger.info("Device decommissioned successfully from GHP.")
         return True

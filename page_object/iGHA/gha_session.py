@@ -1428,3 +1428,9 @@ class GHASession:
         self._logger.info("Start test case: remove device")
         GHADeviceSettingPage.get_device_information(self)
         GHADeviceSettingPage.click_remove_device_btn(self)
+        try:
+            from utils.cambrionix_utils import CambrionixUtils
+
+            CambrionixUtils.mark_decommission_completed(getattr(self, "device_name", None))
+        except Exception:
+            pass
