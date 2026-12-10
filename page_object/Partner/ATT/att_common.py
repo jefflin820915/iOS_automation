@@ -135,6 +135,7 @@ class ATTBasePage(BasePage):
         'type IN {"XCUIElementTypeOther", "XCUIElementTypeCell", '
         '"XCUIElementTypeButton", "XCUIElementTypeAlert", "XCUIElementTypeStaticText"} AND ('
         'label CONTAINS[c] ", now," OR name CONTAINS[c] ", now," '
+        'OR label ENDSWITH[c] ", now" OR name ENDSWITH[c] ", now" '
         'OR label BEGINSWITH[c] "CONNECTED LIFE," OR name BEGINSWITH[c] "CONNECTED LIFE," '
         'OR label CONTAINS[c] "Time Sensitive" OR name CONTAINS[c] "Time Sensitive" '
         'OR (label CONTAINS[c] "Attachment" AND ('

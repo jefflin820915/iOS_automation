@@ -329,12 +329,16 @@ class ATTAccountPage(ATTBasePage):
     def verify_google_account_signed_in(self, timeout: float = 8.0) -> str:
         """Step 6: Verify GHP Google Account on Account page still displays a signed-in account."""
         page = ATTAccountPage._resolve_page(self)
+        page._wait_until_top_notification_disappears(force=True)
 
         # Wait for Account page & locate Google Account row (scroll slightly if needed)
         container: Optional[WebElement] = None
         find_deadline = time.time() + timeout
         scrolled_down = False
         while time.time() < find_deadline:
+            _cleared, notif_waited = page._wait_until_top_notification_disappears_timed()
+            if notif_waited > 0:
+                find_deadline += notif_waited
             container = page._find_google_account_container()
             if container is not None:
                 break
@@ -356,6 +360,9 @@ class ATTAccountPage(ATTBasePage):
         last_detail = ""
         last_combined = ""
         while True:
+            _cleared, notif_waited = page._wait_until_top_notification_disappears_timed()
+            if notif_waited > 0:
+                settle_deadline += notif_waited
             refreshed = page._find_google_account_container() or container
             combined, parts = page._read_google_account_row_parts(refreshed)
             signed_in, kind, detail = page.evaluate_google_account_parts(combined, parts)
@@ -407,57 +414,49 @@ class ATTAccountPage(ATTBasePage):
         BasePage.capture_failure_screenshot(page.driver, reason=msg, force=True, lock=True)
         raise AssertionError(msg)
 
-    def _verify_linked_google_account_settings(
-            self, google_account_row: WebElement, expected_account: str
-    ) -> None:
-        """Click `Google account, <email>` -> enter `Google account settings` and verify link status."""
-        if self._is_on_google_account_settings_page():
-            entered = True
-        else:
-            entered = False
-            target_row: Optional[WebElement] = google_account_row
-            for attempt in range(1, 3):
-                if target_row is None:
-                    target_row = self._find_google_account_container()
-                if target_row is None:
-                    break
-                self._logger.info(
-                    f"[ATT Account] Clicking Google account row ('{expected_account}', attempt {attempt}/2) "
-                    "to check `Google account settings`..."
-                )
-                self._att_tap_element_or_coords(
-                    target_row,
-                    desc=f"Google account ({expected_account})",
-                    prefer_coords=(attempt > 1),
-                )
-                deadline = time.time() + 5.0
-                while time.time() < deadline:
-                    if self._is_on_google_account_settings_page():
-                        entered = True
-                        break
-                    time.sleep(0.4)
-                if entered:
-                    break
-                target_row = self._find_google_account_container()
+    @staticmethod
+    def _extract_email_from_settings_texts(found_texts: List[str], joined_compact: str) -> Optional[
+        re.Match]:
+        """Extract an email address from settings texts, tolerating wrapped line breaks/splits."""
+        email_match = _EMAIL_RE.search(joined_compact)
+        if email_match:
+            return email_match
+        for txt in found_texts:
+            compact_txt = re.sub(r"\s+", "", txt)
+            m = _EMAIL_RE.search(compact_txt)
+            if m:
+                return m
+        for left, right in zip(found_texts[:-1], found_texts[1:]):
+            l_clean = re.sub(r"\s+", "", left)
+            r_clean = re.sub(r"\s+", "", right)
+            if r_clean.startswith("@") or l_clean.endswith("@") or (
+                    "@" in l_clean and "." not in l_clean.split("@", 1)[-1]
+            ):
+                m = _EMAIL_RE.search(l_clean + r_clean)
+                if m:
+                    return m
+        return None
 
-        if not entered:
-            self._logger.warning(
-                "[ATT Account Settings] `Google account settings` subpage did not open on tap; "
-                "relying on signed-in email verified on `Account` page."
-            )
-            return
-
-        # Inspect `Google account`, `Google home`, and `Disconnect Google account` inside Screenshot C
+    def _collect_google_account_settings_elements(self) -> Tuple[List[str], bool]:
+        """Collect visible text snippets and detect unlink/sign-out actions inside Google account settings."""
         found_texts: List[str] = []
         has_disconnect = False
+        unlink_predicate = (
+            'type IN {"XCUIElementTypeButton", "XCUIElementTypeCell", "XCUIElementTypeStaticText"} AND ('
+            'name CONTAINS[c] "Disconnect Google account" OR '
+            'label CONTAINS[c] "Disconnect Google account" OR '
+            'name CONTAINS[c] "Sign out of Google account" OR '
+            'label CONTAINS[c] "Sign out of Google account")'
+        )
+        fallback_text_predicate = (
+            'type IN {"XCUIElementTypeButton", "XCUIElementTypeCell", '
+            '"XCUIElementTypeTextView", "XCUIElementTypeOther"} AND ('
+            'label CONTAINS "@" OR name CONTAINS "@" OR value CONTAINS "@" '
+            'OR label CONTAINS[c] "not signed in" OR name CONTAINS[c] "not signed in")'
+        )
         with self._att_fast_probe():
             try:
-                for b in self.driver.find_elements(
-                        IOS_PREDICATE_BY,
-                        'type == "XCUIElementTypeButton" AND ('
-                        'name CONTAINS[c] "Disconnect Google account" OR '
-                        'label CONTAINS[c] "Disconnect Google account")',
-                ):
+                for b in self.driver.find_elements(IOS_PREDICATE_BY, unlink_predicate):
                     if self._att_is_element_on_screen(b):
                         has_disconnect = True
                         break
@@ -473,28 +472,104 @@ class ATTAccountPage(ATTBasePage):
                         found_texts.append(val)
             except WebDriverException:
                 pass
+            joined_so_far = re.sub(r"[\r\n]+", "", " | ".join(found_texts))
+            if (
+                    "not signed in" not in joined_so_far.lower()
+                    and self._extract_email_from_settings_texts(found_texts, joined_so_far) is None
+            ):
+                try:
+                    for el in self.driver.find_elements(IOS_PREDICATE_BY, fallback_text_predicate):
+                        if not self._att_is_element_on_screen(el):
+                            continue
+                        val = self._att_read_attr(el, ("value", "label", "name"))
+                        if val and val not in found_texts:
+                            found_texts.append(val)
+                except WebDriverException:
+                    pass
+        return found_texts, has_disconnect
 
-        joined_compact = re.sub(r"[\r\n]+", "", " | ".join(found_texts))
-        if "not signed in" in joined_compact.lower():
-            msg = (
-                "GHP Google Account showed 'Not signed in' inside `Google account settings`: "
-                f"{joined_compact[:200]}"
+    def _verify_linked_google_account_settings(
+            self, google_account_row: WebElement, expected_account: str
+    ) -> None:
+        """Click `Google account, <email>` -> enter `Google account settings` and verify link status."""
+        if self._is_on_google_account_settings_page():
+            entered = True
+        else:
+            entered = False
+            target_row: Optional[WebElement] = google_account_row
+            for attempt in range(1, 3):
+                self._wait_until_top_notification_disappears(force=True)
+                if target_row is None:
+                    target_row = self._find_google_account_container()
+                if target_row is None:
+                    break
+                self._logger.info(
+                    f"[ATT Account] Clicking Google account row ('{expected_account}', attempt {attempt}/2) "
+                    "to check `Google account settings`..."
+                )
+                self._att_tap_element_or_coords(
+                    target_row,
+                    desc=f"Google account ({expected_account})",
+                    prefer_coords=(attempt > 1),
+                )
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    _cleared, notif_waited = self._wait_until_top_notification_disappears_timed(
+                        force=True)
+                    if notif_waited > 0:
+                        deadline += notif_waited
+                    if self._is_on_google_account_settings_page():
+                        entered = True
+                        break
+                    time.sleep(0.4)
+                if entered:
+                    break
+                target_row = self._find_google_account_container()
+
+        if not entered:
+            self._logger.warning(
+                "[ATT Account Settings] `Google account settings` subpage did not open on tap; "
+                "relying on signed-in email verified on `Account` page."
             )
-            self._logger.error(msg)
-            BasePage.capture_failure_screenshot(self.driver, reason=msg, force=True, lock=True)
-            raise AssertionError(msg)
+            return
 
-        email_match = _EMAIL_RE.search(joined_compact)
+        # Wait out any iOS notification banner overlay and poll briefly for Google account settings content.
+        inspect_deadline = time.time() + 5.0
+        found_texts: List[str] = []
+        has_disconnect = False
+        email_match = None
         linked_home = ""
-        for idx, txt in enumerate(found_texts[:-1]):
-            if txt.strip().lower() == "google home":
-                linked_home = found_texts[idx + 1].strip()
+        while True:
+            _cleared, notif_waited = self._wait_until_top_notification_disappears_timed(force=True)
+            if notif_waited > 0:
+                inspect_deadline += notif_waited
+
+            found_texts, has_disconnect = self._collect_google_account_settings_elements()
+            joined_compact = re.sub(r"[\r\n]+", "", " | ".join(found_texts))
+            if "not signed in" in joined_compact.lower():
+                msg = (
+                    "GHP Google Account showed 'Not signed in' inside `Google account settings`: "
+                    f"{joined_compact[:200]}"
+                )
+                self._logger.error(msg)
+                BasePage.capture_failure_screenshot(self.driver, reason=msg, force=True, lock=True)
+                raise AssertionError(msg)
+
+            email_match = self._extract_email_from_settings_texts(found_texts, joined_compact)
+            for idx, txt in enumerate(found_texts[:-1]):
+                if txt.strip().lower() == "google home":
+                    linked_home = found_texts[idx + 1].strip()
+                    break
+
+            if email_match or has_disconnect or time.time() >= inspect_deadline:
                 break
+            time.sleep(0.4)
 
         if not email_match and not has_disconnect:
             msg = (
                 "Inside `Google account settings`, neither signed-in email nor "
-                "`Disconnect Google account` was present — GHP account may be unlinked."
+                "`Disconnect Google account` / `Sign out of Google account` was present — "
+                "GHP account may be unlinked."
             )
             self._logger.error(msg)
             BasePage.capture_failure_screenshot(self.driver, reason=msg, force=True, lock=True)
@@ -503,7 +578,7 @@ class ATTAccountPage(ATTBasePage):
         self._logger.info(
             f"[ATT Account Settings] Verified linked GHP Google Account='{email_match.group(0) if email_match else expected_account}'"
             f"{f' | Google home={linked_home!r}' if linked_home else ''}"
-            f" | Disconnect button={has_disconnect}"
+            f" | Disconnect/Sign-out button={has_disconnect}"
         )
 
     def close_account_page(self, timeout: float = 8.0) -> bool:
