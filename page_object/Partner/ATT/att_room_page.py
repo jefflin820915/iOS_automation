@@ -385,13 +385,25 @@ class ATTRoomPage(ATTBasePage):
     def click_back_to_devices(self, timeout: float = 8.0) -> bool:
         """Step 4 (2nd Back): Click top-left BackButton (`label='Devices'`) on Room page -> Devices Home."""
         page = ATTRoomPage._resolve_page(self)
-        win_w, _ = page._att_window_size()
+        win_w, win_h = page._att_window_size()
 
-        for attempt in range(1, 3):
-            page._ensure_att_foreground()
-            page._wait_until_top_notification_disappears(force=True)
+        def _is_on_devices() -> bool:
             with page._att_fast_probe():
-                back_btn: Optional[WebElement] = None
+                try:
+                    return any(
+                        page._att_is_element_on_screen(e, require_visible_attr=True)
+                        for e in page.driver.find_elements(
+                            IOS_PREDICATE_BY,
+                            '(type == "XCUIElementTypeNavigationBar" AND name == "Devices") '
+                            'OR (type == "XCUIElementTypeOther" AND name IN {"Device filters", "Rooms"}) '
+                            'OR (type == "XCUIElementTypeButton" AND name == "devices_tab_button" AND value == "1")',
+                        )
+                    )
+                except WebDriverException:
+                    return False
+
+        def _find_room_back_button() -> Optional[WebElement]:
+            with page._att_fast_probe():
                 try:
                     candidates = page.driver.find_elements(
                         IOS_PREDICATE_BY,
@@ -404,49 +416,100 @@ class ATTRoomPage(ATTBasePage):
                                 and rect.get("y", 0) < 140
                                 and rect.get("x", 0) < int(win_w * 0.40)
                         ):
-                            back_btn = b
-                            break
+                            return b
                 except WebDriverException:
-                    back_btn = None
+                    pass
+                try:
+                    for b in page.driver.find_elements(
+                            AppiumBy.XPATH,
+                            '//XCUIElementTypeNavigationBar//XCUIElementTypeButton',
+                    ):
+                        rect = getattr(b, "rect", None) or {}
+                        b_name = page._att_read_attr(b, ("name",))
+                        if b_name in ("group_settings_navbar_button", "Settings"):
+                            continue
+                        if (
+                                page._att_is_element_on_screen(b)
+                                and rect.get("y", 0) < 140
+                                and rect.get("x", 0) < int(win_w * 0.35)
+                        ):
+                            return b
+                except WebDriverException:
+                    pass
+            return None
+
+        for attempt in range(1, 4):
+            page._ensure_att_foreground()
+            if _is_on_devices():
+                page._logger.info("[ATT Room] Returned to AT&T Devices Home page.")
+                return True
+
+            back_btn: Optional[WebElement] = None
+            btn_deadline = time.time() + min(timeout, 6.0)
+            while time.time() < btn_deadline:
+                if _is_on_devices():
+                    page._logger.info("[ATT Room] Returned to AT&T Devices Home page.")
+                    return True
+                _cleared, notif_waited = page._wait_until_top_notification_disappears_timed(
+                    force=True)
+                if notif_waited > 0:
+                    btn_deadline += notif_waited
+                back_btn = _find_room_back_button()
+                if back_btn is not None:
+                    break
+                page._att_dismiss_system_alert_if_present()
+                time.sleep(0.4)
 
             if back_btn is not None:
                 page._logger.info(
-                    f"[ATT Room] Clicking BackButton to return to Devices page (attempt {attempt}/2)..."
+                    f"[ATT Room] Clicking BackButton to return to Devices page (attempt {attempt}/3)..."
                 )
                 page._att_tap_element_or_coords(
                     back_btn,
                     desc="Room BackButton -> Devices",
                     prefer_coords=(attempt > 1),
                 )
-            else:
+            elif attempt < 3:
                 page._wait_until_top_notification_disappears(force=True)
                 page._logger.info(
-                    f"[ATT Room] BackButton not found via query; tapping top-left nav fallback (attempt {attempt}/2)..."
+                    f"[ATT Room] BackButton not found via query; tapping top-left nav fallback (attempt {attempt}/3)..."
                 )
                 try:
                     page.driver.execute_script("mobile: tap", {"x": 38, "y": 69})
                 except WebDriverException:
                     pass
+            else:
+                page._wait_until_top_notification_disappears(force=True)
+                page._logger.info(
+                    "[ATT Room] Trying iOS left-edge swipe back gesture to return to Devices page..."
+                )
+                page._att_drag(6, win_h // 2, int(win_w * 0.78), win_h // 2, duration=0.22)
 
             deadline = time.time() + min(timeout, 5.0)
             while time.time() < deadline:
-                with page._att_fast_probe():
-                    try:
-                        on_devices = any(
-                            page._att_is_element_on_screen(e, require_visible_attr=True)
-                            for e in page.driver.find_elements(
-                                IOS_PREDICATE_BY,
-                                '(type == "XCUIElementTypeNavigationBar" AND name == "Devices") '
-                                'OR (type == "XCUIElementTypeOther" AND name IN {"Device filters", "Rooms"}) '
-                                'OR (type == "XCUIElementTypeButton" AND name == "devices_tab_button" AND value == "1")',
-                            )
-                        )
-                    except WebDriverException:
-                        on_devices = False
-                if on_devices:
+                if _is_on_devices():
                     page._logger.info("[ATT Room] Returned to AT&T Devices Home page.")
                     return True
+                _cleared, notif_waited = page._wait_until_top_notification_disappears_timed(
+                    force=True)
+                if notif_waited > 0:
+                    deadline += notif_waited
                 time.sleep(0.4)
+
+        sess = getattr(page, "session", None)
+        att_devices_page = getattr(sess, "attdevicespage", None) if sess is not None else None
+        if att_devices_page is not None and hasattr(att_devices_page, "go_to_devices_tab"):
+            try:
+                page._logger.warning(
+                    "[ATT Room] Standard Back attempts exhausted; unwinding via ATTDevicesPage.go_to_devices_tab()..."
+                )
+                if att_devices_page.go_to_devices_tab(timeout=timeout):
+                    page._logger.info(
+                        "[ATT Room] Returned to AT&T Devices Home page via recovery unwind.")
+                    return True
+            except Exception as unwind_err:
+                page._logger.warning(
+                    f"[ATT Room] Recovery unwind to Devices tab failed: {unwind_err}")
 
         msg = "Failed to navigate back from AT&T Room page to Devices Home page."
         page._logger.error(msg)

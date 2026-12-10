@@ -65,7 +65,7 @@ class ATTDevicesPage(ATTBasePage):
     )
 
     ACCOUNT_DRAWER_BTN_PREDICATE: str = (
-        'type == "XCUIElementTypeButton" AND ('
+        'type IN {"XCUIElementTypeButton", "XCUIElementTypeCell", "XCUIElementTypeOther"} AND ('
         'name == "Account" OR name BEGINSWITH "Account " '
         'OR label == "Account" OR label BEGINSWITH "Account ")'
     )
@@ -568,12 +568,12 @@ class ATTDevicesPage(ATTBasePage):
     def _find_home_settings_account_button(self) -> Optional[WebElement]:
         """Locate the profile/account button (`Account Ios Test, ...`) inside `Home settings`."""
         with self._att_fast_probe():
-            # 1. Button whose name/label starts with 'Account ' (Screenshot A: 'Account Ios Test, test19@...')
+            # 1. Button/cell whose name/label starts with 'Account ' (Screenshot A: 'Account Ios Test, test19@...')
             try:
                 for btn in self.driver.find_elements(
                         IOS_PREDICATE_BY, self.ACCOUNT_DRAWER_BTN_PREDICATE
                 ):
-                    if self._att_is_element_on_screen(btn, min_y=95):
+                    if self._att_is_element_on_screen(btn, min_y=55):
                         return btn
             except WebDriverException:
                 pass
@@ -584,15 +584,15 @@ class ATTDevicesPage(ATTBasePage):
                         AppiumBy.XPATH,
                         '//XCUIElementTypeButton[.//XCUIElementTypeImage[@name="icon48X48GenericAvatar"]]',
                 ):
-                    if self._att_is_element_on_screen(btn, min_y=95):
+                    if self._att_is_element_on_screen(btn, min_y=55):
                         return btn
             except WebDriverException:
                 pass
 
-            # 3. Fallback: button showing AT&T email (`@`) on Home settings body
+            # 3. Fallback: button/cell showing AT&T email (`@`) on Home settings body
             try:
                 for btn in self.driver.find_elements(AppiumBy.CLASS_NAME, "XCUIElementTypeButton"):
-                    if not self._att_is_element_on_screen(btn, min_y=95):
+                    if not self._att_is_element_on_screen(btn, min_y=55):
                         continue
                     txt = self._att_read_attr(btn, ("name", "label", "value"))
                     low = txt.lower()
@@ -719,6 +719,7 @@ class ATTDevicesPage(ATTBasePage):
         # Phase 2: Inside `Home settings`, click the Account button (`Account Ios Test, ...`)
         if home_settings_opened or page._is_home_settings_page_open_probe():
             for attempt in range(1, 3):
+                page._ensure_att_foreground()
                 page._wait_until_top_notification_disappears(force=True)
                 acct_btn: Optional[WebElement] = None
                 find_deadline = time.time() + min(timeout, 6.0)
@@ -726,7 +727,8 @@ class ATTDevicesPage(ATTBasePage):
                     if page._is_account_page_open_probe():
                         page._logger.info("[ATT Settings] Account page opened.")
                         return True
-                    _cleared, notif_waited = page._wait_until_top_notification_disappears_timed()
+                    _cleared, notif_waited = page._wait_until_top_notification_disappears_timed(
+                        force=True)
                     if notif_waited > 0:
                         find_deadline += notif_waited
                     acct_btn = page._find_home_settings_account_button()
@@ -734,7 +736,15 @@ class ATTDevicesPage(ATTBasePage):
                         break
                     time.sleep(0.5)
                 if acct_btn is None:
-                    break
+                    if not page._is_home_settings_page_open_probe():
+                        break
+                    if attempt == 1:
+                        page._logger.warning(
+                            "[ATT Settings] Account row not visible yet inside `Home settings` (attempt 1/2); "
+                            "waiting for animations/notifications and retrying..."
+                        )
+                        page._att_scroll_vertical("up")
+                    continue
                 acct_label = page._att_read_attr(acct_btn, ("name", "label"))
                 page._logger.info(
                     f"[ATT Settings] Clicking Account row in Home settings ('{acct_label}', attempt {attempt}/2)..."
@@ -749,6 +759,11 @@ class ATTDevicesPage(ATTBasePage):
                     if page._is_account_page_open_probe():
                         page._logger.info("[ATT Settings] Entered `Account` page successfully.")
                         return True
+                    _cleared, notif_waited = page._wait_until_top_notification_disappears_timed(
+                        force=True)
+                    if notif_waited > 0:
+                        deadline += notif_waited
+                        continue
                     time.sleep(0.4)
 
         msg = "Clicked top-left Settings (`app_settings_navbar_button`), but could not reach `Account` page."

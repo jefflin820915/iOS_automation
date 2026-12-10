@@ -131,6 +131,15 @@ class ATTBasePage(BasePage):
         'OR label BEGINSWITH[c] "NOTIFICATION," '
         'OR label BEGINSWITH[c] "NOTIFICATION:"'
     )
+    SPRINGBOARD_FAST_BANNER_PREDICATE: str = (
+        'type IN {"XCUIElementTypeOther", "XCUIElementTypeCell", '
+        '"XCUIElementTypeButton", "XCUIElementTypeAlert", "XCUIElementTypeStaticText"} AND ('
+        'label CONTAINS[c] ", now," OR name CONTAINS[c] ", now," '
+        'OR label BEGINSWITH[c] "CONNECTED LIFE," OR name BEGINSWITH[c] "CONNECTED LIFE," '
+        'OR label CONTAINS[c] "Time Sensitive" OR name CONTAINS[c] "Time Sensitive" '
+        'OR (label CONTAINS[c] "Attachment" AND ('
+        'label CONTAINS[c] "CONNECTED LIFE" OR label CONTAINS[c] "Person" OR label CONTAINS[c] "Motion")))'
+    )
     SPRINGBOARD_FALLBACK_BANNER_PREDICATE: str = (
         'type IN {"XCUIElementTypeOther", "XCUIElementTypeCell", '
         '"XCUIElementTypeButton", "XCUIElementTypeAlert"}'
@@ -276,6 +285,8 @@ class ATTBasePage(BasePage):
         if rect and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
             cx = int(rect["x"] + rect["width"] * x_ratio)
             cy = int(rect["y"] + rect["height"] * y_ratio)
+            if cy < 160:
+                self._wait_until_top_notification_disappears(force=True)
             try:
                 self.driver.execute_script("mobile: tap", {"x": cx, "y": cy})
                 return True
@@ -352,38 +363,44 @@ class ATTBasePage(BasePage):
                 elements: List[WebElement],
                 *,
                 strict_banner: bool,
+                require_displayed_true: bool = False,
         ) -> Optional[str]:
             for el in elements:
                 try:
+                    # Check geometry first to discard non-banner elements in 1 RPC before querying visibility/labels.
+                    rect = el.rect or {}
+                    raw_w = rect.get("width")
+                    raw_h = rect.get("height")
+                    raw_x = rect.get("x")
+                    raw_y = rect.get("y")
+                    rw = float(0 if raw_w is None else raw_w)
+                    rh = float(0 if raw_h is None else raw_h)
+                    rx = float(0 if raw_x is None else raw_x)
+                    ry = float(-999 if raw_y is None else raw_y)
+                    cx = rx + rw / 2.0
+                    min_y = -10
+                    top_limit = int(win_h * 0.25) if strict_banner else max_y
+                    min_h = 40 if strict_banner else 32
+                    height_limit = int(win_h * 0.50) if strict_banner else max_h
+                    width_limit = int(win_w * 0.55) if strict_banner else min_w
+                    if not (
+                            rw >= width_limit
+                            and min_h <= rh <= height_limit
+                            and min_y <= ry <= top_limit
+                            and (ry + rh) > 20
+                            and 0 <= cx <= win_w
+                    ):
+                        continue
+                    if strict_banner and (ry + rh) > int(win_h * 0.55):
+                        continue
                     if hasattr(el, "is_displayed"):
                         displayed = el.is_displayed()
-                        if strict_banner:
+                        if require_displayed_true:
                             if displayed is not True:
                                 continue
                         elif displayed is False:
                             continue
-                    rect = el.rect or {}
                 except WebDriverException:
-                    continue
-                rw = float(rect.get("width", 0) or 0)
-                rh = float(rect.get("height", 0) or 0)
-                rx = float(rect.get("x", 0) or 0)
-                ry = float(rect.get("y", -999) or -999)
-                cx = rx + rw / 2.0
-                min_y = 4 if strict_banner else -10
-                top_limit = int(win_h * 0.22) if strict_banner else max_y
-                min_h = 48 if strict_banner else 32
-                height_limit = int(win_h * 0.30) if strict_banner else max_h
-                width_limit = int(win_w * 0.60) if strict_banner else min_w
-                if not (
-                        rw >= width_limit
-                        and min_h <= rh <= height_limit
-                        and min_y <= ry <= top_limit
-                        and (ry + rh) > 20
-                        and 0 <= cx <= win_w
-                ):
-                    continue
-                if strict_banner and (ry + rh) > int(win_h * 0.38):
                     continue
                 txt = self._att_read_attr(el, ("label", "name", "value"))
                 if strict_banner:
@@ -403,14 +420,26 @@ class ATTBasePage(BasePage):
         except WebDriverException:
             pass
 
-        # iOS 17/18/26 SpringBoard fallback: catch floating top notification platters even when
-        # AccessibilityIdentifier differs from 'NotificationShortLookView'.
+        # iOS 17/18/26 SpringBoard: check targeted banner-text predicate in 1 fast call before full fallback scan.
         if in_springboard:
+            try:
+                fast_sb = self.driver.find_elements(
+                    IOS_PREDICATE_BY, self.SPRINGBOARD_FAST_BANNER_PREDICATE
+                )
+                hit = _extract_matching_banner(
+                    fast_sb, strict_banner=True, require_displayed_true=False
+                )
+                if hit is not None:
+                    return hit
+            except WebDriverException:
+                pass
             try:
                 sb_candidates = self.driver.find_elements(
                     IOS_PREDICATE_BY, self.SPRINGBOARD_FALLBACK_BANNER_PREDICATE
                 )
-                return _extract_matching_banner(sb_candidates, strict_banner=True)
+                return _extract_matching_banner(
+                    sb_candidates, strict_banner=True, require_displayed_true=True
+                )
             except WebDriverException:
                 pass
         return None
@@ -443,7 +472,7 @@ class ATTBasePage(BasePage):
                     self.driver.update_settings(
                         {
                             "defaultActiveApplication": "com.apple.springboard",
-                            "snapshotMaxDepth": 12,
+                            "snapshotMaxDepth": 20,
                         }
                     )
                     banner = self._match_top_notification_in_active_context(in_springboard=True)
