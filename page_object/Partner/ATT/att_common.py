@@ -137,7 +137,11 @@ class ATTBasePage(BasePage):
         'label CONTAINS[c] ", now," OR name CONTAINS[c] ", now," '
         'OR label ENDSWITH[c] ", now" OR name ENDSWITH[c] ", now" '
         'OR label BEGINSWITH[c] "CONNECTED LIFE," OR name BEGINSWITH[c] "CONNECTED LIFE," '
+        'OR label CONTAINS[c] "GOOGLE HOME" OR name CONTAINS[c] "GOOGLE HOME" '
         'OR label CONTAINS[c] "Time Sensitive" OR name CONTAINS[c] "Time Sensitive" '
+        'OR label CONTAINS[c] "Unfamiliar face" OR name CONTAINS[c] "Unfamiliar face" '
+        'OR label CONTAINS[c] "Unknown face" OR name CONTAINS[c] "Unknown face" '
+        'OR label CONTAINS[c] "Familiar face" OR name CONTAINS[c] "Familiar face" '
         'OR (label CONTAINS[c] "Attachment" AND ('
         'label CONTAINS[c] "CONNECTED LIFE" OR label CONTAINS[c] "Person" OR label CONTAINS[c] "Motion")))'
     )
@@ -365,6 +369,8 @@ class ATTBasePage(BasePage):
                 *,
                 strict_banner: bool,
                 require_displayed_true: bool = False,
+                check_displayed: bool = True,
+                allow_compact_text: bool = False,
         ) -> Optional[str]:
             for el in elements:
                 try:
@@ -382,19 +388,31 @@ class ATTBasePage(BasePage):
                     min_y = -10
                     top_limit = int(win_h * 0.25) if strict_banner else max_y
                     min_h = 40 if strict_banner else 32
-                    height_limit = int(win_h * 0.50) if strict_banner else max_h
+                    height_limit = int(win_h * 0.55) if strict_banner else max_h
                     width_limit = int(win_w * 0.55) if strict_banner else min_w
-                    if not (
+                    is_full_banner_geom = (
                             rw >= width_limit
                             and min_h <= rh <= height_limit
                             and min_y <= ry <= top_limit
                             and (ry + rh) > 20
                             and 0 <= cx <= win_w
-                    ):
+                    )
+                    # SpringBoard fast banner predicate also matches banner child StaticTexts
+                    # (e.g. "GOOGLE HOME, ...", "Unfamiliar face seen", "Person, Ustica, now")
+                    # whose individual bounding box is smaller than the full banner container.
+                    is_compact_banner_label = (
+                            allow_compact_text
+                            and rw >= 36
+                            and 12 <= rh <= height_limit
+                            and 10 <= ry <= int(win_h * 0.38)
+                            and (ry + rh) >= 24
+                            and 0 <= cx <= win_w
+                    )
+                    if not (is_full_banner_geom or is_compact_banner_label):
                         continue
-                    if strict_banner and (ry + rh) > int(win_h * 0.55):
+                    if strict_banner and (ry + rh) > int(win_h * 0.60):
                         continue
-                    if hasattr(el, "is_displayed"):
+                    if check_displayed and hasattr(el, "is_displayed"):
                         displayed = el.is_displayed()
                         if require_displayed_true:
                             if displayed is not True:
@@ -415,7 +433,11 @@ class ATTBasePage(BasePage):
             candidates = self.driver.find_elements(
                 IOS_PREDICATE_BY, self.TOP_NOTIFICATION_BANNER_PREDICATE
             )
-            hit = _extract_matching_banner(candidates, strict_banner=False)
+            hit = _extract_matching_banner(
+                candidates,
+                strict_banner=False,
+                check_displayed=(not in_springboard),
+            )
             if hit is not None:
                 return hit
         except WebDriverException:
@@ -428,7 +450,11 @@ class ATTBasePage(BasePage):
                     IOS_PREDICATE_BY, self.SPRINGBOARD_FAST_BANNER_PREDICATE
                 )
                 hit = _extract_matching_banner(
-                    fast_sb, strict_banner=True, require_displayed_true=False
+                    fast_sb,
+                    strict_banner=True,
+                    require_displayed_true=False,
+                    check_displayed=False,
+                    allow_compact_text=True,
                 )
                 if hit is not None:
                     return hit
@@ -473,7 +499,7 @@ class ATTBasePage(BasePage):
                     self.driver.update_settings(
                         {
                             "defaultActiveApplication": "com.apple.springboard",
-                            "snapshotMaxDepth": 20,
+                            "snapshotMaxDepth": 35,
                         }
                     )
                     banner = self._match_top_notification_in_active_context(in_springboard=True)

@@ -246,6 +246,24 @@ class ATTAccountPage(ATTBasePage):
                             found.append(val)
             except WebDriverException:
                 pass
+            if not any("@" in txt or "not signed in" in txt.lower() for txt in found):
+                try:
+                    for el in self.driver.find_elements(
+                            IOS_PREDICATE_BY,
+                            'type IN {"XCUIElementTypeButton", "XCUIElementTypeOther", "XCUIElementTypeTextView"} AND ('
+                            'label CONTAINS "@" OR name CONTAINS "@" OR value CONTAINS "@" '
+                            'OR label CONTAINS[c] "not signed in" OR name CONTAINS[c] "not signed in")',
+                    ):
+                        if not self._att_is_element_on_screen(el):
+                            continue
+                        r = getattr(el, "rect", None) or {}
+                        sy = r.get("y", -1)
+                        if card_top <= sy <= card_bottom:
+                            val = self._att_read_attr(el, ("value", "label", "name"))
+                            if val and val not in found:
+                                found.append(val)
+                except WebDriverException:
+                    pass
         return found
 
     def _read_google_account_row_parts(self, container: WebElement) -> Tuple[str, List[str]]:
@@ -336,7 +354,7 @@ class ATTAccountPage(ATTBasePage):
         find_deadline = time.time() + timeout
         scrolled_down = False
         while time.time() < find_deadline:
-            _cleared, notif_waited = page._wait_until_top_notification_disappears_timed()
+            _cleared, notif_waited = page._wait_until_top_notification_disappears_timed(force=True)
             if notif_waited > 0:
                 find_deadline += notif_waited
             container = page._find_google_account_container()
@@ -354,13 +372,15 @@ class ATTAccountPage(ATTBasePage):
             BasePage.capture_failure_screenshot(page.driver, reason=msg, force=True, lock=True)
             raise AssertionError(msg)
 
-        # Poll briefly in case account status finishes loading asynchronously after Account opens
-        settle_deadline = time.time() + 4.0
+        # Poll briefly in case account status finishes loading asynchronously or after a notification clears
+        settle_deadline = time.time() + max(timeout, 8.0)
         last_kind = "PENDING"
         last_detail = ""
         last_combined = ""
+        poll_attempts = 0
         while True:
-            _cleared, notif_waited = page._wait_until_top_notification_disappears_timed()
+            poll_attempts += 1
+            _cleared, notif_waited = page._wait_until_top_notification_disappears_timed(force=True)
             if notif_waited > 0:
                 settle_deadline += notif_waited
             refreshed = page._find_google_account_container() or container
@@ -402,7 +422,7 @@ class ATTAccountPage(ATTBasePage):
                 except Exception:
                     pass
                 return detail
-            if kind == "SIGNED_OUT" or time.time() >= settle_deadline:
+            if kind == "SIGNED_OUT" or (time.time() >= settle_deadline and poll_attempts >= 2):
                 break
             time.sleep(0.5)
 
@@ -442,11 +462,14 @@ class ATTAccountPage(ATTBasePage):
         found_texts: List[str] = []
         has_disconnect = False
         unlink_predicate = (
-            'type IN {"XCUIElementTypeButton", "XCUIElementTypeCell", "XCUIElementTypeStaticText"} AND ('
+            'type IN {"XCUIElementTypeButton", "XCUIElementTypeCell", '
+            '"XCUIElementTypeStaticText", "XCUIElementTypeOther"} AND ('
             'name CONTAINS[c] "Disconnect Google account" OR '
             'label CONTAINS[c] "Disconnect Google account" OR '
+            'value CONTAINS[c] "Disconnect Google account" OR '
             'name CONTAINS[c] "Sign out of Google account" OR '
-            'label CONTAINS[c] "Sign out of Google account")'
+            'label CONTAINS[c] "Sign out of Google account" OR '
+            'value CONTAINS[c] "Sign out of Google account")'
         )
         fallback_text_predicate = (
             'type IN {"XCUIElementTypeButton", "XCUIElementTypeCell", '
@@ -534,12 +557,14 @@ class ATTAccountPage(ATTBasePage):
             return
 
         # Wait out any iOS notification banner overlay and poll briefly for Google account settings content.
-        inspect_deadline = time.time() + 5.0
+        inspect_deadline = time.time() + 8.0
         found_texts: List[str] = []
         has_disconnect = False
         email_match = None
         linked_home = ""
+        poll_attempts = 0
         while True:
+            poll_attempts += 1
             _cleared, notif_waited = self._wait_until_top_notification_disappears_timed(force=True)
             if notif_waited > 0:
                 inspect_deadline += notif_waited
@@ -561,7 +586,8 @@ class ATTAccountPage(ATTBasePage):
                     linked_home = found_texts[idx + 1].strip()
                     break
 
-            if email_match or has_disconnect or time.time() >= inspect_deadline:
+            if email_match or has_disconnect or (
+                    time.time() >= inspect_deadline and poll_attempts >= 2):
                 break
             time.sleep(0.4)
 
@@ -587,6 +613,7 @@ class ATTAccountPage(ATTBasePage):
         win_w, win_h = page._att_window_size()
 
         for step in range(1, 7):
+            page._ensure_att_foreground()
             sheet_before = page._current_settings_sheet_kind()
             if sheet_before is None:
                 break

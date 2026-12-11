@@ -83,8 +83,8 @@ class ATTDevicesPage(ATTBasePage):
         '"Disconnect Google account", "Sign out of Google account"} '
         'OR label IN {"Disconnect Google account", "Sign out of Google account"})) '
         'OR (type == "XCUIElementTypeNavigationBar" AND ('
-        'name IN {"Dashboard", "Activity", "Automations", "Alarms", "Account", "Google account settings"} '
-        'OR label IN {"Dashboard", "Activity", "Automations", "Alarms", "Account", "Google account settings"})) '
+        'name IN {"Account", "Google account settings"} '
+        'OR label IN {"Account", "Google account settings"})) '
         'OR (type == "XCUIElementTypeStaticText" AND ('
         'name IN {"Home settings", "System settings", "Smart home integrations", "Google account settings"} '
         'OR label IN {"Home settings", "System settings", "Smart home integrations", "Google account settings"}))'
@@ -134,6 +134,25 @@ class ATTDevicesPage(ATTBasePage):
                 pass
         return False
 
+    def _is_non_devices_tab_open(self) -> bool:
+        """Return True when another top-level tab (`Dashboard`, `Activity`, `Automations`, `Alarms`) is active."""
+        with self._att_fast_probe():
+            try:
+                for nav in self.driver.find_elements(
+                        IOS_PREDICATE_BY, self.NON_DEVICES_TAB_NAVBAR_PREDICATE
+                ):
+                    if self._att_is_element_on_screen(nav, require_visible_attr=True):
+                        return True
+                for dash_btn in self.driver.find_elements(
+                        IOS_PREDICATE_BY,
+                        'type == "XCUIElementTypeButton" AND name == "dashboard_tab_button" AND value == "1"',
+                ):
+                    if self._att_is_element_on_screen(dash_btn, require_visible_attr=True):
+                        return True
+            except WebDriverException:
+                pass
+        return False
+
     def is_on_devices_page(self) -> bool:
         """Return True only when the AT&T `Devices` tab (NOT Dashboard, Room, Live, or modal) is active."""
         win_w, _ = self._att_window_size()
@@ -141,14 +160,8 @@ class ATTDevicesPage(ATTBasePage):
             try:
                 # Reject pushed sub-pages (Room / Live), modal sheets (Home settings / Account),
                 # and other tabs (Dashboard / Activity / Automations / Alarms) first.
-                if self._is_subpage_or_modal_open():
+                if self._is_subpage_or_modal_open() or self._is_non_devices_tab_open():
                     return False
-                for dash_btn in self.driver.find_elements(
-                        IOS_PREDICATE_BY,
-                        'type == "XCUIElementTypeButton" AND name == "dashboard_tab_button" AND value == "1"',
-                ):
-                    if self._att_is_element_on_screen(dash_btn, require_visible_attr=True):
-                        return False
 
                 for nav in self.driver.find_elements(IOS_PREDICATE_BY,
                                                      self.DEVICES_NAVBAR_PREDICATE):
@@ -192,19 +205,28 @@ class ATTDevicesPage(ATTBasePage):
                     for elem in self.driver.find_elements(by, loc):
                         rect = getattr(elem, "rect", None) or {}
                         # Bottom tab bar sits near the bottom of screen (e.g. y >= win_h * 0.72)
-                        if rect.get("width", 0) > 0 and rect.get("y", 0) >= int(win_h * 0.70):
+                        if (
+                                self._att_is_element_on_screen(elem, require_visible_attr=True)
+                                and rect.get("width", 0) > 0
+                                and rect.get("y", 0) >= int(win_h * 0.70)
+                        ):
                             return elem
                 except WebDriverException:
                     continue
         return None
 
-    def _dismiss_transient_overlays_to_tabs(self, max_steps: int = 8) -> bool:
+    def _dismiss_transient_overlays_to_tabs(
+            self, max_steps: int = 8, budget_s: float = 25.0
+    ) -> bool:
         """Step back out of Google account settings / Account / Home settings / Room / Live until Tabs appear.
 
         Returns True when `Devices` tab itself is confirmed active, False otherwise.
         """
         win_w, win_h = self._att_window_size()
+        unwind_deadline = time.time() + budget_s
         for step in range(1, max_steps + 1):
+            if step > 1 and time.time() >= unwind_deadline:
+                break
             self._ensure_att_foreground()
             if self.is_on_devices_page():
                 return True
@@ -212,7 +234,9 @@ class ATTDevicesPage(ATTBasePage):
             if not subpage_or_modal and self._is_tab_bar_visible():
                 return False
             self._att_dismiss_system_alert_if_present()
-            self._wait_until_top_notification_disappears(force=True)
+            _cleared, notif_waited = self._wait_until_top_notification_disappears_timed(force=True)
+            if notif_waited > 0:
+                unwind_deadline += notif_waited
             clicked = False
             use_coords = step % 2 == 0
             with self._att_fast_probe():
@@ -261,7 +285,7 @@ class ATTDevicesPage(ATTBasePage):
                     except WebDriverException:
                         pass
 
-                # 2. Standalone top-left Back/Close button outside NavigationBar (e.g. modal 'X' / '<' circle)
+                # 2. Standalone top-left Back/Close (or top-right Close/Done) button outside NavigationBar
                 if not clicked:
                     try:
                         btns = self.driver.find_elements(
@@ -270,17 +294,25 @@ class ATTDevicesPage(ATTBasePage):
                         for btn in btns:
                             rect = getattr(btn, "rect", None) or {}
                             b_name = self._att_read_attr(btn, ("name",))
+                            b_label = self._att_read_attr(btn, ("label", "name")).lower()
                             if b_name == "app_settings_navbar_button":
                                 continue
-                            if (
-                                    self._att_is_element_on_screen(btn, require_visible_attr=True)
-                                    and rect.get("y", 0) < 140
+                            if not self._att_is_element_on_screen(btn, require_visible_attr=True):
+                                continue
+                            is_top_left = (
+                                    rect.get("y", 0) < 140
                                     and rect.get("x", 0) < int(win_w * 0.30)
                                     and rect.get("width", 0) <= 90
                                     and rect.get("height", 0) <= 70
-                            ):
+                            )
+                            is_top_right_close = (
+                                    rect.get("y", 0) < 140
+                                    and rect.get("x", 0) >= int(win_w * 0.65)
+                                    and b_label in {"close", "done", "dismiss", "cancel", "xmark"}
+                            )
+                            if is_top_left or is_top_right_close:
                                 if self._att_tap_element_or_coords(
-                                        btn, desc="Top-left Back/Close", prefer_coords=use_coords
+                                        btn, desc="Overlay Back/Close", prefer_coords=use_coords
                                 ):
                                     clicked = True
                                     break
@@ -290,17 +322,34 @@ class ATTDevicesPage(ATTBasePage):
             if clicked:
                 time.sleep(0.8)
             still_in_modal = (
-                    self._is_home_settings_page_open_probe() or self._is_account_page_open_probe()
+                    self._is_home_settings_page_open_probe()
+                    or self._is_account_page_open_probe()
+                    or self._is_subpage_or_modal_open()
             )
             if not clicked or (still_in_modal and step >= 2):
                 if still_in_modal:
-                    self._wait_until_top_notification_disappears(force=True)
-                    self._logger.info(
-                        "[ATT Devices] Settings modal still open; swiping down to dismiss..."
-                    )
-                    self._att_drag(
-                        win_w // 2, int(win_h * 0.28), win_w // 2, int(win_h * 0.88)
-                    )
+                    _c2, nw2 = self._wait_until_top_notification_disappears_timed(force=True)
+                    if nw2 > 0:
+                        unwind_deadline += nw2
+                    if self._is_home_settings_page_open_probe() or self._is_account_page_open_probe():
+                        self._logger.info(
+                            "[ATT Devices] Settings modal still open; swiping down to dismiss..."
+                        )
+                        self._att_drag(
+                            win_w // 2, int(win_h * 0.28), win_w // 2, int(win_h * 0.88)
+                        )
+                    else:
+                        self._logger.info(
+                            "[ATT Devices] Subpage/modal still open; trying edge/sheet unwind gesture..."
+                        )
+                        if step % 2 == 0:
+                            self._att_drag(
+                                win_w // 2, int(win_h * 0.28), win_w // 2, int(win_h * 0.88)
+                            )
+                        else:
+                            self._att_drag(
+                                12, win_h // 2, int(win_w * 0.72), win_h // 2, duration=0.25
+                            )
                     time.sleep(0.8)
                     continue
                 if not clicked:
@@ -311,25 +360,42 @@ class ATTDevicesPage(ATTBasePage):
         """Ensure AT&T Connected Life is on the `Devices` main tab (Screenshot 1 -> Screenshot 2)."""
         page = ATTDevicesPage._resolve_page(self)
         page._ensure_att_foreground()
-        page._wait_until_top_notification_disappears()
+        page._wait_until_top_notification_disappears(force=True)
         if page._dismiss_transient_overlays_to_tabs():
             page._logger.info("[ATT Devices] Already on Devices page.")
             return True
 
         deadline = time.time() + timeout
+        tap_attempt = 0
         while time.time() < deadline:
             page._ensure_att_foreground()
             page._att_dismiss_system_alert_if_present()
+            _cleared, notif_waited = page._wait_until_top_notification_disappears_timed(force=True)
+            if notif_waited > 0:
+                deadline += notif_waited
             if page.is_on_devices_page():
                 page._logger.info("[ATT Devices] Devices page became visible.")
                 return True
+            if page._is_subpage_or_modal_open():
+                if page._dismiss_transient_overlays_to_tabs(max_steps=3, budget_s=10.0):
+                    page._logger.info("[ATT Devices] Devices page visible after unwinding overlay.")
+                    return True
             tab_btn = page._find_devices_tab_button()
             if tab_btn is not None:
+                tap_attempt += 1
                 page._logger.info(
                     "[ATT Devices] Clicking bottom 'Devices' tab (`devices_tab_button`)...")
-                page._att_tap_element_or_coords(tab_btn, desc="Devices Tab")
+                page._att_tap_element_or_coords(
+                    tab_btn,
+                    desc="Devices Tab",
+                    prefer_coords=(tap_attempt % 2 == 0),
+                )
                 wait_end = min(deadline, time.time() + 4.0)
                 while time.time() < wait_end:
+                    _c2, nw2 = page._wait_until_top_notification_disappears_timed()
+                    if nw2 > 0:
+                        wait_end += nw2
+                        deadline += nw2
                     if page.is_on_devices_page():
                         page._logger.info("[ATT Devices] Entered Devices page successfully.")
                         return True
