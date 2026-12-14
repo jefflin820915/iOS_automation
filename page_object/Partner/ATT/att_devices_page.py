@@ -40,8 +40,17 @@ class ATTDevicesPage(ATTBasePage):
     )
 
     DEVICES_PAGE_MARKER_PREDICATE: str = (
-        '(type IN {"XCUIElementTypeOther", "XCUIElementTypeStaticText"} AND '
-        'name IN {"Device filters", "Rooms", "In your home"}) '
+        '(type IN {"XCUIElementTypeOther", "XCUIElementTypeStaticText"} AND ('
+        'name IN {"Device filters", "Rooms", "In your home"} '
+        'OR label IN {"Device filters", "Rooms", "In your home"})) '
+        'OR (type == "XCUIElementTypeCell" AND name == "cameras_button") '
+        'OR (type == "XCUIElementTypeButton" AND name == "devices_tab_button" AND value == "1")'
+    )
+
+    EXCLUSIVE_DEVICES_MARKER_PREDICATE: str = (
+        '(type IN {"XCUIElementTypeOther", "XCUIElementTypeStaticText"} AND ('
+        'name IN {"Device filters", "In your home"} '
+        'OR label IN {"Device filters", "In your home"})) '
         'OR (type == "XCUIElementTypeCell" AND name == "cameras_button") '
         'OR (type == "XCUIElementTypeButton" AND name == "devices_tab_button" AND value == "1")'
     )
@@ -138,16 +147,16 @@ class ATTDevicesPage(ATTBasePage):
         """Return True when another top-level tab (`Dashboard`, `Activity`, `Automations`, `Alarms`) is active."""
         with self._att_fast_probe():
             try:
-                for nav in self.driver.find_elements(
-                        IOS_PREDICATE_BY, self.NON_DEVICES_TAB_NAVBAR_PREDICATE
-                ):
-                    if self._att_is_element_on_screen(nav, require_visible_attr=True):
-                        return True
                 for dash_btn in self.driver.find_elements(
                         IOS_PREDICATE_BY,
                         'type == "XCUIElementTypeButton" AND name == "dashboard_tab_button" AND value == "1"',
                 ):
                     if self._att_is_element_on_screen(dash_btn, require_visible_attr=True):
+                        return True
+                for nav in self.driver.find_elements(
+                        IOS_PREDICATE_BY, self.NON_DEVICES_TAB_NAVBAR_PREDICATE
+                ):
+                    if self._att_is_element_on_screen(nav, require_visible_attr=True):
                         return True
             except WebDriverException:
                 pass
@@ -158,14 +167,27 @@ class ATTDevicesPage(ATTBasePage):
         win_w, _ = self._att_window_size()
         with self._att_fast_probe():
             try:
-                # Reject pushed sub-pages (Room / Live), modal sheets (Home settings / Account),
-                # and other tabs (Dashboard / Activity / Automations / Alarms) first.
-                if self._is_subpage_or_modal_open() or self._is_non_devices_tab_open():
+                # Reject pushed sub-pages (Room / Live) and modal sheets (Home settings / Account) first.
+                if self._is_subpage_or_modal_open():
                     return False
 
+                for dash_btn in self.driver.find_elements(
+                        IOS_PREDICATE_BY,
+                        'type == "XCUIElementTypeButton" AND name == "dashboard_tab_button" AND value == "1"',
+                ):
+                    if self._att_is_element_on_screen(dash_btn, require_visible_attr=True):
+                        return False
+
+                # Exclusive Devices markers take precedence over any lingering Dashboard NavigationBar
+                # kept alive in UIKit/SwiftUI's tab hierarchy after a cold launch -> tab switch.
                 for nav in self.driver.find_elements(IOS_PREDICATE_BY,
                                                      self.DEVICES_NAVBAR_PREDICATE):
-                    if self._att_is_element_on_screen(nav, require_visible_attr=True):
+                    if self._att_is_element_on_screen(nav):
+                        return True
+                for excl in self.driver.find_elements(
+                        IOS_PREDICATE_BY, self.EXCLUSIVE_DEVICES_MARKER_PREDICATE
+                ):
+                    if self._att_is_element_on_screen(excl):
                         return True
                 for title_el in self.driver.find_elements(
                         IOS_PREDICATE_BY,
@@ -178,6 +200,10 @@ class ATTDevicesPage(ATTBasePage):
                             and 40 <= rect.get("x", 0) <= int(win_w * 0.75)
                     ):
                         return True
+
+                if self._is_non_devices_tab_open():
+                    return False
+
                 for marker in self.driver.find_elements(
                         IOS_PREDICATE_BY, self.DEVICES_PAGE_MARKER_PREDICATE
                 ):
@@ -333,10 +359,10 @@ class ATTDevicesPage(ATTBasePage):
                         unwind_deadline += nw2
                     if self._is_home_settings_page_open_probe() or self._is_account_page_open_probe():
                         self._logger.info(
-                            "[ATT Devices] Settings modal still open; swiping down to dismiss..."
+                            "[ATT Devices] Settings modal still open; swiping down from sheet header to dismiss..."
                         )
                         self._att_drag(
-                            win_w // 2, int(win_h * 0.28), win_w // 2, int(win_h * 0.88)
+                            win_w // 2, 125, win_w // 2, int(win_h * 0.88)
                         )
                     else:
                         self._logger.info(
@@ -344,7 +370,7 @@ class ATTDevicesPage(ATTBasePage):
                         )
                         if step % 2 == 0:
                             self._att_drag(
-                                win_w // 2, int(win_h * 0.28), win_w // 2, int(win_h * 0.88)
+                                win_w // 2, 125, win_w // 2, int(win_h * 0.88)
                             )
                         else:
                             self._att_drag(
@@ -655,9 +681,13 @@ class ATTDevicesPage(ATTBasePage):
             except WebDriverException:
                 pass
 
-            # 3. Fallback: button/cell showing AT&T email (`@`) on Home settings body
+            # 3. Fallback: button/cell/row showing AT&T email (`@`) on Home settings body
             try:
-                for btn in self.driver.find_elements(AppiumBy.CLASS_NAME, "XCUIElementTypeButton"):
+                for btn in self.driver.find_elements(
+                        IOS_PREDICATE_BY,
+                        'type IN {"XCUIElementTypeButton", "XCUIElementTypeCell", "XCUIElementTypeOther"} '
+                        'AND (name CONTAINS "@" OR label CONTAINS "@" OR value CONTAINS "@")',
+                ):
                     if not self._att_is_element_on_screen(btn, min_y=55):
                         continue
                     txt = self._att_read_attr(btn, ("name", "label", "value"))
@@ -771,7 +801,8 @@ class ATTDevicesPage(ATTBasePage):
                         home_settings_opened = True
                         page._logger.info("[ATT Settings] Opened `Home settings` page.")
                         break
-                    _cleared, notif_waited = page._wait_until_top_notification_disappears_timed()
+                    _cleared, notif_waited = page._wait_until_top_notification_disappears_timed(
+                        force=True)
                     if notif_waited > 0:
                         deadline += notif_waited
                         continue
@@ -788,7 +819,7 @@ class ATTDevicesPage(ATTBasePage):
                 page._ensure_att_foreground()
                 page._wait_until_top_notification_disappears(force=True)
                 acct_btn: Optional[WebElement] = None
-                find_deadline = time.time() + min(timeout, 6.0)
+                find_deadline = time.time() + min(timeout, 8.0)
                 while time.time() < find_deadline:
                     if page._is_account_page_open_probe():
                         page._logger.info("[ATT Settings] Account page opened.")
@@ -802,7 +833,7 @@ class ATTDevicesPage(ATTBasePage):
                         break
                     time.sleep(0.5)
                 if acct_btn is None:
-                    if not page._is_home_settings_page_open_probe():
+                    if attempt == 2 and not page._is_home_settings_page_open_probe():
                         break
                     if attempt == 1:
                         page._logger.warning(

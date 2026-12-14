@@ -134,8 +134,10 @@ class ATTBasePage(BasePage):
     SPRINGBOARD_FAST_BANNER_PREDICATE: str = (
         'type IN {"XCUIElementTypeOther", "XCUIElementTypeCell", '
         '"XCUIElementTypeButton", "XCUIElementTypeAlert", "XCUIElementTypeStaticText"} AND ('
-        'label CONTAINS[c] ", now," OR name CONTAINS[c] ", now," '
+        'label ==[c] "now" OR name ==[c] "now" '
+        'OR label CONTAINS[c] ", now," OR name CONTAINS[c] ", now," '
         'OR label ENDSWITH[c] ", now" OR name ENDSWITH[c] ", now" '
+        'OR label CONTAINS[c] "m ago" OR name CONTAINS[c] "m ago" '
         'OR label BEGINSWITH[c] "CONNECTED LIFE," OR name BEGINSWITH[c] "CONNECTED LIFE," '
         'OR label CONTAINS[c] "GOOGLE HOME" OR name CONTAINS[c] "GOOGLE HOME" '
         'OR label CONTAINS[c] "Time Sensitive" OR name CONTAINS[c] "Time Sensitive" '
@@ -146,8 +148,8 @@ class ATTBasePage(BasePage):
         'label CONTAINS[c] "CONNECTED LIFE" OR label CONTAINS[c] "Person" OR label CONTAINS[c] "Motion")))'
     )
     SPRINGBOARD_FALLBACK_BANNER_PREDICATE: str = (
-        'type IN {"XCUIElementTypeOther", "XCUIElementTypeCell", '
-        '"XCUIElementTypeButton", "XCUIElementTypeAlert"}'
+        'type == "XCUIElementTypeAlert" '
+        'OR name CONTAINS[c] "ShortLook" OR name CONTAINS[c] "Platter"'
     )
     SPRINGBOARD_IGNORED_PREFIXES: Tuple[str, ...] = (
         "sb",

@@ -686,7 +686,7 @@ class ATTCameraLivePage(ATTBasePage):
                             f' OR (type == "XCUIElementTypeNavigationBar" AND name ==[c] "{escaped_room}")'
                         )
                     if any(
-                            page._att_is_element_on_screen(e, require_visible_attr=True)
+                            page._att_is_element_on_screen(e)
                             for e in page.driver.find_elements(IOS_PREDICATE_BY, room_query)
                     ):
                         return True
@@ -694,7 +694,7 @@ class ATTCameraLivePage(ATTBasePage):
                             IOS_PREDICATE_BY, page.BACK_TO_ROOM_BTN_PREDICATE
                     ):
                         if (
-                                page._att_is_element_on_screen(b, require_visible_attr=True)
+                                page._att_is_element_on_screen(b)
                                 and page._att_norm(page._att_read_attr(b, ("label",))) == "devices"
                         ):
                             return True
@@ -702,10 +702,22 @@ class ATTCameraLivePage(ATTBasePage):
                     pass
             return False
 
+        def _is_already_unwound_to_devices() -> bool:
+            from page_object.Partner.ATT.att_devices_page import ATTDevicesPage
+
+            devices_page = getattr(getattr(page, "session", None), "attdevicespage", None)
+            if not isinstance(devices_page, ATTDevicesPage):
+                devices_page = ATTDevicesPage(page.driver)
+            return devices_page.is_on_devices_page()
+
         for attempt in range(1, 3):
             page._ensure_att_foreground()
             if _is_in_room_view():
                 page._logger.info(f"[ATT Live] Already back in Room page '{target_room}'.")
+                return True
+            if attempt > 1 and _is_already_unwound_to_devices():
+                page._logger.info(
+                    "[ATT Live] Already unwound past Room page directly to Devices tab.")
                 return True
             page._wait_until_top_notification_disappears(force=True)
             back_btn = _find_visible_back_button()
@@ -746,14 +758,24 @@ class ATTCameraLivePage(ATTBasePage):
 
             deadline = time.time() + min(timeout, 5.0)
             while time.time() < deadline:
+                _cleared, notif_waited = page._wait_until_top_notification_disappears_timed(
+                    force=True)
+                if notif_waited > 0:
+                    deadline += notif_waited
                 if _is_in_room_view():
                     page._logger.info(f"[ATT Live] Returned to Room page '{target_room}'.")
+                    return True
+                if _is_already_unwound_to_devices():
+                    page._logger.info("[ATT Live] Unwound directly back to Devices tab.")
                     return True
                 time.sleep(0.4)
 
             page._ensure_att_foreground()
             if _is_in_room_view():
                 page._logger.info(f"[ATT Live] Returned to Room page '{target_room}'.")
+                return True
+            if _is_already_unwound_to_devices():
+                page._logger.info("[ATT Live] Unwound directly back to Devices tab.")
                 return True
 
         # Last-resort interactive edge-swipe back (iOS NavigationController pop gesture)
@@ -765,6 +787,9 @@ class ATTCameraLivePage(ATTBasePage):
         time.sleep(0.8)
         if _is_in_room_view():
             page._logger.info(f"[ATT Live] Returned to Room page '{target_room}' via edge swipe.")
+            return True
+        if _is_already_unwound_to_devices():
+            page._logger.info("[ATT Live] Unwound to Devices tab via edge swipe.")
             return True
 
         msg = f"Failed to navigate back from Live Stream to Room page '{target_room}'."

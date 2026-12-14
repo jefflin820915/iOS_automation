@@ -687,7 +687,7 @@ class ATTAccountPage(ATTBasePage):
                     page._logger.info(
                         f"[ATT Account] Swiping down `{sheet_before}` modal sheet fallback..."
                     )
-                    page._att_drag(win_w // 2, int(win_h * 0.28), win_w // 2, int(win_h * 0.88))
+                    page._att_drag(win_w // 2, 125, win_w // 2, int(win_h * 0.88))
 
                 time.sleep(0.8)
                 page._wait_until_top_notification_disappears()
