@@ -793,6 +793,12 @@ class GHPSession:
                         b.click()
                         time.sleep(1.5)
                         return True
+            if not dev_page._is_tab_bar_visible() and dev_page._has_live_player_controls():
+                self._logger.warning(
+                    f"[Emergency Teardown] Long-press on '{title}' landed on Camera Live View; "
+                    "opening Camera Settings via player 'Settings' button..."
+                )
+                return bool(GHPCameraLivePage.click_setting_btn(self))
         except WebDriverException as err:
             recover_or_raise_wda(self, err, stage="long-press Device Details")
             self._logger.warning(f"[Emergency Teardown] Long-press fallback failed: {err}")

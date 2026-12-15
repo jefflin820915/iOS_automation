@@ -269,17 +269,59 @@ class GHPDevicePage(BasePage):
                 return vals[0], ""
         return raw.strip(), ""
 
+    @classmethod
+    def _get_fallback_device_names(cls, device_name: str) -> List[str]:
+        """Return default GHP hardware-type fallback names when custom naming reverts.
+
+        Examples:
+            '2K Battery Doorbell Camera' -> ['Doorbell']
+            'Onn Wired Indoor Camera'    -> ['Camera']
+        """
+        low = cls._norm(device_name)
+        if not low:
+            return []
+        if "doorbell" in low and low != "doorbell":
+            return ["Doorbell"]
+        if "camera" in low and low != "camera":
+            return ["Camera"]
+        return []
+
+    def _record_resolved_device_name(self, resolved_name: str) -> None:
+        """Persist matched tile title on session/driver for post-remove verification."""
+        clean = (resolved_name or "").strip()
+        if not clean:
+            return
+        sess = getattr(self, "session", None)
+        if sess is not None:
+            try:
+                sess.resolved_device_name = clean
+            except Exception:
+                pass
+        if getattr(self, "driver", None) is not None:
+            try:
+                setattr(self.driver, "_ghp_resolved_tile_name", clean)
+            except Exception:
+                pass
+
     def _candidate_device_names(self, device_name: str) -> List[str]:
         """Return ordered candidate names to match for `device_name` on the Devices tab."""
         names: List[str] = []
+        seen = set()
+
+        def _add(cand: Optional[str]) -> None:
+            val = (cand or "").strip()
+            if not val:
+                return
+            key = self._norm(val)
+            if key and key not in seen:
+                seen.add(key)
+                names.append(val)
+
         clean = (device_name or "").strip()
-        if clean:
-            names.append(clean)
-        fallback_commissioned = getattr(self.driver, "_ghp_commissioned_tile_name", None)
-        if fallback_commissioned and str(fallback_commissioned).strip():
-            fb = str(fallback_commissioned).strip()
-            if self._norm(fb) not in {self._norm(n) for n in names}:
-                names.append(fb)
+        _add(clean)
+        _add(getattr(self.driver, "_ghp_commissioned_tile_name", None))
+        for fb in self._get_fallback_device_names(clean):
+            _add(fb)
         return names
 
     def _find_visible_tile_for_name(self, target_name: str) -> Optional[
@@ -637,6 +679,7 @@ class GHPDevicePage(BasePage):
             BasePage.capture_failure_screenshot(page.driver, reason=msg, force=False, lock=True)
             raise AssertionError(msg)
         _tile, title, status = hit
+        page._record_resolved_device_name(title)
         page._logger.info(
             f"Confirmed device '{title}' exists on GHP Devices tab (status='{status}').")
         return True
@@ -667,6 +710,7 @@ class GHPDevicePage(BasePage):
         tile, title, status = page._wait_until_camera_tile_ready(
             target, hit, max_scrolls=max_scrolls, ready_wait_timeout=ready_wait_timeout
         )
+        page._record_resolved_device_name(title)
         tile = page._ensure_tile_in_safe_tap_zone(tile, title)
 
         for attempt in range(1, 4):

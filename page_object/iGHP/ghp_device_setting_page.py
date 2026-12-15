@@ -675,6 +675,16 @@ class GHPDeviceSettingPage(BasePage):
         )
         with self._fast_probe():
             try:
+                # Devices / Automations / Settings TabBar also exposes a 'Settings' button;
+                # never confuse the main TabBar with CameraLiveView's player controls.
+                tab_bars = self.driver.find_elements(
+                    AppiumBy.CLASS_NAME, "XCUIElementTypeTabBar"
+                )
+                if any(tb.is_displayed() for tb in tab_bars):
+                    return False
+            except WebDriverException:
+                pass
+            try:
                 p_elems = self.driver.find_elements(IOS_PREDICATE_BY, player_pred)
                 on_player = any(e.is_displayed() for e in p_elems)
             except WebDriverException as err:
@@ -1519,6 +1529,11 @@ class GHPDeviceSettingPage(BasePage):
             btn = self._find_settings_decommission_button()
             if btn is not None:
                 return btn
+            if self._is_on_camera_player_screen() and self._reopen_settings_if_on_player_page():
+                btn = self._find_settings_decommission_button()
+                if btn is not None:
+                    return btn
+                continue
             if not self._scroll_settings_down_checked():
                 break
         return self._find_settings_decommission_button()
