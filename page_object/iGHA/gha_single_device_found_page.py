@@ -2,7 +2,7 @@
 import re
 import time
 from contextlib import contextmanager
-from typing import Iterator, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 from appium.webdriver.common.appiumby import AppiumBy
 from appium.webdriver.webelement import WebElement
 from selenium.common.exceptions import StaleElementReferenceException, WebDriverException
@@ -19,8 +19,10 @@ class GHASingleDeviceFoundPage(BasePage):
     Both pages share the 'Set up a different device' button, so it is not a unique marker.
     """
     NEXT_BTN_LOCATORS: List[Locator] = [
-        (AppiumBy.IOS_CLASS_CHAIN, '**/XCUIElementTypeButton[`name == "Footer_actionBar" AND label == "Next"`]'),
-        (AppiumBy.IOS_PREDICATE, 'type == "XCUIElementTypeButton" AND (label == "Next" OR name == "Next")'),
+        (AppiumBy.IOS_CLASS_CHAIN,
+         '**/XCUIElementTypeButton[`name == "Footer_actionBar" AND label == "Next"`]'),
+        (AppiumBy.IOS_PREDICATE,
+         'type == "XCUIElementTypeButton" AND (label == "Next" OR name == "Next")'),
         (AppiumBy.ACCESSIBILITY_ID, "Next"),
     ]
     DIFFERENT_DEVICE_BTN_LOCATORS: List[Locator] = [
@@ -85,6 +87,11 @@ class GHASingleDeviceFoundPage(BasePage):
         'type == "XCUIElementTypeButton" AND name == "image-title-subtitle" AND visible == 1',
     )
     TITLE_PREFIX_PATTERN = re.compile(r"^(set up|add)\s+", re.IGNORECASE)
+    DEVICE_NAME_ALIASES: Dict[str, Tuple[str, ...]] = {
+        "hd wired indoor camera": ("indoor camera (plug-in, 1080p)",),
+        "hd wired indoor camera dvt": ("indoor camera (plug-in, 1080p)",),
+        "ref2 battery doorbell camera": ("2k battery doorbell camera",),
+    }
     IGNORED_TITLES = {
         "set up a different device",
         "set up nearby devices",
@@ -147,9 +154,11 @@ class GHASingleDeviceFoundPage(BasePage):
                 pass
         return None
 
-    def _sdf_find_first(self, locators: List[Locator], allow_hidden: bool = False) -> Optional[WebElement]:
+    def _sdf_find_first(self, locators: List[Locator], allow_hidden: bool = False) -> Optional[
+        WebElement]:
         for by, value in locators:
-            elem = self._sdf_find_any(by, value) if allow_hidden else self._sdf_find_displayed(by, value)
+            elem = self._sdf_find_any(by, value) if allow_hidden else self._sdf_find_displayed(by,
+                                                                                               value)
             if elem is not None:
                 return elem
         return None
@@ -251,10 +260,14 @@ class GHASingleDeviceFoundPage(BasePage):
                         f"[SingleDevice] Detected multi-device 'Set up nearby devices' list (cards={card_count})."
                     )
                     return False
+
                 has_navbar = self._sdf_find_any(*self.NAV_BAR) is not None
                 has_subtitle = self._sdf_has_nearby_subtitle()
-                has_next = self._sdf_find_first(self.NEXT_BTN_LOCATORS, allow_hidden=True) is not None
-                has_diff_btn = self._sdf_find_first(self.DIFFERENT_DEVICE_BTN_LOCATORS, allow_hidden=True) is not None
+                has_next = self._sdf_find_first(self.NEXT_BTN_LOCATORS,
+                                                allow_hidden=True) is not None
+                has_diff_btn = self._sdf_find_first(self.DIFFERENT_DEVICE_BTN_LOCATORS,
+                                                    allow_hidden=True) is not None
+
                 if has_navbar or has_subtitle or (has_next and has_diff_btn and card_count <= 1):
                     self._logger.info(
                         f"[SingleDevice] Confirmed 'Single Device Found' page "
@@ -262,6 +275,7 @@ class GHASingleDeviceFoundPage(BasePage):
                         f"next={has_next}, diff_btn={has_diff_btn}, cards={card_count})."
                     )
                     return True
+
                 # If 1 multi-device card button is visible and there is no SingleDevice marker or Next button,
                 # check if 'Set up nearby devices' / multi-device list is already displayed.
                 if card_count == 1 and not has_next and not has_navbar and not has_subtitle:
@@ -278,6 +292,7 @@ class GHASingleDeviceFoundPage(BasePage):
                 pass
             time.sleep(self.SDF_POLL_INTERVAL)
         return False
+
     def _sdf_extract_title_once(self) -> str:
         """Single non-blocking attempt to read the detected device title from Header_title / Header_rootView."""
         # 1. Direct Header_title (may have visible==false inside accessible Header_rootView)
@@ -285,6 +300,7 @@ class GHASingleDeviceFoundPage(BasePage):
         raw_title = self._sdf_read_text(title_elem)
         if raw_title:
             return raw_title
+
         # 2. Parent Header_rootView (e.g. "Set up Ref2 Battery Camera, This device was detected nearby")
         root_elem = self._sdf_find_any(*self.HEADER_ROOT)
         root_text = self._sdf_read_text(root_elem)
@@ -293,6 +309,7 @@ class GHASingleDeviceFoundPage(BasePage):
             candidate = parts[0].strip().rstrip(",")
             if candidate:
                 return candidate
+
         # 3. Any StaticText starting with "Set up " or "Add "
         with self._sdf_no_implicit_wait():
             try:
@@ -317,17 +334,20 @@ class GHASingleDeviceFoundPage(BasePage):
                 return title
             time.sleep(self.SDF_POLL_INTERVAL)
         return self._sdf_extract_title_once()
+
     def is_title_match_device(self, target_device_name: str) -> bool:
-        """Check whether the header title refers to the target device (case-insensitive)."""
+        """Check whether the header title refers to the target device or a known alias (case-insensitive)."""
         detected_title = self.get_detected_device_title(timeout=self.SDF_TITLE_WAIT_TIMEOUT)
         detected_name = self.TITLE_PREFIX_PATTERN.sub("", detected_title).strip()
+        detected_norm = " ".join(detected_name.lower().split())
         target_clean = (target_device_name or "").strip()
-        if not target_clean:
-            matched = bool(detected_name)
+        target_norm = " ".join(target_clean.lower().split())
+        if not target_norm:
+            matched = bool(detected_norm)
         else:
-            matched = bool(detected_name) and (
-                    target_clean.lower() in detected_name.lower()
-                    or detected_name.lower() in target_clean.lower()
+            candidates = [target_norm, *self.DEVICE_NAME_ALIASES.get(target_norm, ())]
+            matched = bool(detected_norm) and any(
+                cand in detected_norm or detected_norm in cand for cand in candidates
             )
         self._logger.info(
             f"[SingleDevice] Title: '{detected_title}' (Device: '{detected_name}') | "
@@ -344,7 +364,8 @@ class GHASingleDeviceFoundPage(BasePage):
                 return False
             try:
                 if use_coordinates:
-                    self._logger.warning("[SingleDevice] Still on page. Retrying 'Next' with coordinate tap...")
+                    self._logger.warning(
+                        "[SingleDevice] Still on page. Retrying 'Next' with coordinate tap...")
                     self._sdf_tap_center(next_btn)
                 else:
                     self._logger.info("[SingleDevice] Clicking 'Next'...")
@@ -352,18 +373,22 @@ class GHASingleDeviceFoundPage(BasePage):
             except WebDriverException as err:
                 self._logger.warning(f"[SingleDevice] Tap on 'Next' failed: {err}")
                 continue
-            if self._sdf_wait_gone([self.NAV_BAR, self.NEXT_BTN_LOCATORS[0]], timeout=self.SDF_LEAVE_PAGE_TIMEOUT):
-                self._logger.info("[SingleDevice] Successfully proceeded from Single Device Found page.")
+            if self._sdf_wait_gone([self.NAV_BAR, self.NEXT_BTN_LOCATORS[0]],
+                                   timeout=self.SDF_LEAVE_PAGE_TIMEOUT):
+                self._logger.info(
+                    "[SingleDevice] Successfully proceeded from Single Device Found page.")
                 return True
         self._logger.error("[SingleDevice] Failed to leave Single Device Found page.")
         return False
+
     def click_different_device_button(self) -> bool:
         """Click 'Set up a different device' and verify leaving SingleDeviceFoundView."""
         for use_coordinates in (False, True):
             diff_btn = self._sdf_find_first(self.DIFFERENT_DEVICE_BTN_LOCATORS, allow_hidden=True)
             if diff_btn is None:
                 if use_coordinates:
-                    self._logger.info("[SingleDevice] 'Set up a different device' button already gone.")
+                    self._logger.info(
+                        "[SingleDevice] 'Set up a different device' button already gone.")
                     return True
                 self._logger.warning("[SingleDevice] 'Set up a different device' button not found.")
                 return False
@@ -377,13 +402,15 @@ class GHASingleDeviceFoundPage(BasePage):
                     self._logger.info("[SingleDevice] Clicking 'Set up a different device'...")
                     diff_btn.click()
             except WebDriverException as err:
-                self._logger.warning(f"[SingleDevice] Tap on 'Set up a different device' failed: {err}")
+                self._logger.warning(
+                    f"[SingleDevice] Tap on 'Set up a different device' failed: {err}")
                 continue
             if self._sdf_wait_gone(
                     [self.NAV_BAR, self.DIFFERENT_DEVICE_BTN_LOCATORS[0]],
                     timeout=3.5,
             ):
-                self._logger.info("[SingleDevice] Clicked 'Set up a different device' and left Single Device page.")
+                self._logger.info(
+                    "[SingleDevice] Clicked 'Set up a different device' and left Single Device page.")
                 return True
         self._logger.warning("[SingleDevice] Finished clicking 'Set up a different device'.")
         return True
@@ -395,20 +422,24 @@ class GHASingleDeviceFoundPage(BasePage):
         if self._sdf_find_any(*self.NAV_BAR) is not None:
             return False
         return self._sdf_find_first(self.HOME_READY_LOCATORS) is not None
+
     def click_back_btn(self) -> bool:
         """Close or back out of the setup flow until returning to GHA Home screen."""
-        self._logger.info("[SingleDevice] Looking for close/back button to return to Home screen...")
+        self._logger.info(
+            "[SingleDevice] Looking for close/back button to return to Home screen...")
         clicked_any = False
         prev_label: Optional[str] = None
         for step in range(1, self.SDF_MAX_BACK_STEPS + 1):
             if step > 1 and self._sdf_is_on_home_page():
                 self._logger.info("[SingleDevice] Confirmed back on GHA Home screen.")
                 return True
+
             btn = self._sdf_find_first(self.BACK_BTN_LOCATORS, allow_hidden=True)
             if btn is None:
                 if clicked_any and self._sdf_is_on_home_page():
                     return True
                 break
+
             btn_label = self._sdf_read_text(btn) or "close/back"
             use_coordinates = (btn_label == prev_label)
             prev_label = btn_label
@@ -430,13 +461,18 @@ class GHASingleDeviceFoundPage(BasePage):
                 self._logger.warning(f"[SingleDevice] Tap on '{btn_label}' failed: {err}")
             clicked_any = True
             time.sleep(1.5)
+
             if self._sdf_is_on_home_page():
-                self._logger.info(f"[SingleDevice] Clicked '{btn_label}' and returned to Home screen.")
+                self._logger.info(
+                    f"[SingleDevice] Clicked '{btn_label}' and returned to Home screen.")
                 return True
+
         if clicked_any:
             self._logger.info("[SingleDevice] Completed back/close button sequence.")
             return True
-        self._logger.warning("[SingleDevice] Fallback: tapping top-left navigation bar corner (28, 56)...")
+
+        self._logger.warning(
+            "[SingleDevice] Fallback: tapping top-left navigation bar corner (28, 56)...")
         try:
             self.driver.execute_script("mobile: tap", {"x": 28, "y": 56})
             time.sleep(1.5)
@@ -446,7 +482,8 @@ class GHASingleDeviceFoundPage(BasePage):
             return False
 
     @classmethod
-    def handle_if_present(cls, session_or_page, target_device_name: str = "", timeout: float = 10.0) -> bool:
+    def handle_if_present(cls, session_or_page, target_device_name: str = "",
+                          timeout: float = 10.0) -> bool:
         """Handle the Single Device Found screen if present.
         Returns:
             True  -> Single page matched target and 'Next' was clicked successfully.
@@ -455,6 +492,7 @@ class GHASingleDeviceFoundPage(BasePage):
         """
         from page_object.iGHA.gha_add_page import GHAAddPage
         from page_object.iGHA.gha_home_page import GHAHomePage
+
         driver = (
             session_or_page
             if hasattr(session_or_page, "find_elements")
@@ -466,7 +504,8 @@ class GHASingleDeviceFoundPage(BasePage):
         resolved_target = str(raw_target or "").strip()
         page = cls(driver)
         if not page.is_single_device_found_page(timeout=timeout):
-            page._logger.info("[SingleDevice] Not a Single Device screen. Proceeding with list flow...")
+            page._logger.info(
+                "[SingleDevice] Not a Single Device screen. Proceeding with list flow...")
             return False
         if page.is_title_match_device(resolved_target):
             return page.click_next_button()

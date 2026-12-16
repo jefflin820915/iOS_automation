@@ -15,13 +15,16 @@ class GHASetUpDevicePage(BasePage):
     """Class for handling Google Home device setup ('Set up nearby devices') page on iOS."""
     EXPECTED_DEVICE_IDENTIFIERS: Dict[str, str] = {
         "Onn Wired Indoor Camera": "5502:4233:1658",
-        "2K Battery Indoor&Outdoor Camera": "4738:21505:2329",
+        "Ref2 Battery Camera": "4738:21505:2329",
         "HD Wired Indoor Camera": "4738:20482:2447",
         "2K Battery Doorbell Camera": "4738:21009:1573",
         "Onn Wired Indoor Camera New": "5502:4233:687",
         "HD Wired Indoor Camera DVT": "4738:20483:1682",
-        "2K Battery Outdoor Camera": "4738:21507:4085",
-        "HOMA 1080P Wired Indoor Camera": "4738:20482:3350",
+    }
+    DEVICE_NAME_ALIASES: Dict[str, Tuple[str, ...]] = {
+        "hd wired indoor camera": ("indoor camera (plug-in, 1080p)",),
+        "hd wired indoor camera dvt": ("indoor camera (plug-in, 1080p)",),
+        "ref2 battery doorbell camera": ("2k battery doorbell camera",),
     }
 
     @contextlib.contextmanager
@@ -71,6 +74,11 @@ class GHASetUpDevicePage(BasePage):
             return True
         if display and (target == display or target in display or display in target):
             return True
+        for alias in GHASetUpDevicePage.DEVICE_NAME_ALIASES.get(target, ()):
+            if alias == title or alias in title or title in alias:
+                return True
+            if display and (alias == display or alias in display or display in alias):
+                return True
         # Handle model prefix aliases such as 'Ref2 Battery Doorbell Camera' vs '2K Battery Doorbell Camera'
         target_words = target.split()
         if len(target_words) >= 3:
