@@ -15,11 +15,13 @@ class GHASetUpDevicePage(BasePage):
     """Class for handling Google Home device setup ('Set up nearby devices') page on iOS."""
     EXPECTED_DEVICE_IDENTIFIERS: Dict[str, str] = {
         "Onn Wired Indoor Camera": "5502:4233:1658",
-        "Ref2 Battery Camera": "4738:21505:2329",
+        "2K Battery Indoor&Outdoor Camera": "4738:21505:2329",
         "HD Wired Indoor Camera": "4738:20482:2447",
         "2K Battery Doorbell Camera": "4738:21009:1573",
         "Onn Wired Indoor Camera New": "5502:4233:687",
         "HD Wired Indoor Camera DVT": "4738:20483:1682",
+        "2K Battery Outdoor Camera": "4738:21507:4085",
+        "HOMA 1080P Wired Indoor Camera": "4738:20482:3350",
     }
     DEVICE_NAME_ALIASES: Dict[str, Tuple[str, ...]] = {
         "hd wired indoor camera": ("indoor camera (plug-in, 1080p)",),
